@@ -1452,7 +1452,13 @@ jobs:
             --output "${RUNNER_TEMP}/attested.json"
           rm -f "${RUNNER_TEMP}/oidc.jwt"
 
-          VERIFY_OUT="$(cage-conformance verify-report "${RUNNER_TEMP}/attested.json")"
+          PARTIES_ARGS=()
+          if [ "${GITHUB_REPOSITORY}" != "google/cybernetic-agent-governance-engine" ]; then
+            python3 -c 'import json, os, pathlib; p = json.loads(pathlib.Path("packages/cage-conformance/src/cage_conformance/parties.json").read_text(encoding="utf-8")); repo = "github:" + os.environ["GITHUB_REPOSITORY"]; [v.__setitem__("author", [repo]) for v in p["profiles"].values()]; pathlib.Path(os.environ["RUNNER_TEMP"], "fork-parties.json").write_text(json.dumps(p), encoding="utf-8")'
+            PARTIES_ARGS=(--parties "${RUNNER_TEMP}/fork-parties.json")
+          fi
+
+          VERIFY_OUT="$(cage-conformance verify-report "${RUNNER_TEMP}/attested.json" "${PARTIES_ARGS[@]}")"
           echo "${VERIFY_OUT}"
           grep -q "conformant=True" <<<"${VERIFY_OUT}"
           grep -q "posture=AUTHOR_SELF_TEST" <<<"${VERIFY_OUT}"
