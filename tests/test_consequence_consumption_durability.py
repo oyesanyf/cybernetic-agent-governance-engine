@@ -150,6 +150,10 @@ async def test_acknowledged_marker_is_consumed(valkey, client) -> None:
     assert valkey.replica_value(_key("rcpt-1")) == valkey.value(_key("rcpt-1"))
 
 
+@pytest.mark.covers(
+    "src.gateway.governance.consequence_authority_store:ConsequenceAuthorityStore._acknowledge#if acks < policy.replicas:",
+    "src.gateway.governance.consequence_authority_store:ConsequenceAuthorityStore._unacknowledged#raise ConsumptionNotReplicatedError",
+)
 async def test_short_ack_under_strict_refuses_and_keeps_the_marker(
     valkey, client
 ) -> None:
@@ -162,6 +166,10 @@ async def test_short_ack_under_strict_refuses_and_keeps_the_marker(
     assert await store.consume_once("rcpt-2", BINDING) is False
 
 
+@pytest.mark.covers(
+    "src.gateway.governance.consequence_authority_store:ConsequenceAuthorityStore._acknowledge#WAIT failed (",
+    "src.gateway.governance.consequence_authority_store:ConsequenceAuthorityStore._unacknowledged#raise ConsumptionNotReplicatedError",
+)
 async def test_wait_error_under_strict_refuses_and_keeps_the_marker(
     valkey, client
 ) -> None:
@@ -213,6 +221,10 @@ async def test_a_waiting_policy_needs_a_positive_timeout(client) -> None:
         )
 
 
+@pytest.mark.covers(
+    "src.gateway.infrastructure.redis_replication:acknowledged_replicas#the socket that carried the write is gone",
+    "src.gateway.governance.consequence_authority_store:ConsequenceAuthorityStore._unacknowledged#raise ConsumptionNotReplicatedError",
+)
 async def test_unpinnable_client_refuses_under_strict() -> None:
     """A client the store cannot pin can't prove the WAIT counted the marker."""
     store = ConsequenceAuthorityStore(
@@ -261,6 +273,10 @@ async def test_wait_is_not_resent_after_a_connection_error(valkey, client) -> No
     assert valkey.connections_running("WAIT") == []
 
 
+@pytest.mark.covers(
+    "src.gateway.infrastructure.redis_replication:acknowledged_replicas#the socket that carried the write is gone",
+    "src.gateway.governance.consequence_authority_store:ConsequenceAuthorityStore._unacknowledged#raise ConsumptionNotReplicatedError",
+)
 async def test_reconnect_between_write_and_wait_refuses(
     valkey, client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -282,6 +298,9 @@ async def test_reconnect_between_write_and_wait_refuses(
     assert valkey.connections_running("WAIT") == []
 
 
+@pytest.mark.covers(
+    "src.gateway.infrastructure.redis_replication:acknowledged_replicas#the socket that carried the write is gone"
+)
 async def test_acknowledged_replicas_refuses_a_replaced_socket(valkey, client) -> None:
     pinned, _ = await pinned_connection(client)
     try:
@@ -565,3 +584,35 @@ async def test_cbf_commit_does_not_resend_wait_after_connection_drop(
     # The commit's WAIT never reached valkey on a reconnected socket; only the
     # strict-mode rollback's [EVAL, WAIT] ran on its own pinned connection.
     assert valkey.connections_running("WAIT") == valkey.connections_running("EVAL")
+
+
+@pytest.mark.covers(
+    "src.gateway.governance.safety.cbf_engine:ControlBarrierFunction._sync_to_replicas#type(target_client) is AsyncRedis",
+)
+async def test_cbf_sync_to_replicas_with_async_redis_and_no_socket_fails_closed(
+    valkey, client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #909: when _sync_to_replicas() receives AsyncRedis with socket=None,
+    the ``type(target_client) is AsyncRedis`` branch must route to
+    ``acknowledged_replicas()`` and fail closed without sending ``WAIT``.
+    """
+    from redis.asyncio import Redis as AsyncRedis
+
+    import src.gateway.governance.safety.cbf_engine as cbf_module
+    from src.cage_finance.invariants import CashBarrier, finance_cost_resolver
+    from src.gateway.governance.safety.cbf_engine import ControlBarrierFunction
+
+    assert type(client) is AsyncRedis
+    cbf = ControlBarrierFunction(
+        invariant=CashBarrier(gamma=0.5),
+        cost_resolver=finance_cost_resolver,
+        skip_epoch_seed=True,
+    )
+    cbf.tracer = None
+    monkeypatch.setattr(cbf_module, "_WAIT_REPLICAS", 1)
+    monkeypatch.setattr(cbf_module, "_WAIT_TIMEOUT_MS", 100)
+
+    ok = await cbf._sync_to_replicas(client=client, socket=None)
+
+    assert ok is False
+    assert valkey.connections_running("WAIT") == []

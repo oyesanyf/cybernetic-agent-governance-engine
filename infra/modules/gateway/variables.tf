@@ -480,3 +480,33 @@ variable "use_mock_broker" {
   type        = bool
   default     = false
 }
+
+variable "webauthn_rp_id" {
+  description = "Relying Party ID for human HITL WebAuthn assertion verification during DeferQueue consumption (CAGE_WEBAUTHN_RP_ID; POAM-2026-210). Must be set to a real non-example host under enforcing postures."
+  type        = string
+  default     = ""
+}
+
+variable "webauthn_allowed_origins" {
+  description = "Allowed HTTPS Relying Party origins for human HITL WebAuthn assertions (CAGE_WEBAUTHN_ALLOWED_ORIGINS; POAM-2026-210). Must be set to real non-example HTTPS origins under enforcing postures."
+  type        = list(string)
+  default     = []
+}
+
+variable "webauthn_credentials_json" {
+  description = "Out-of-band public-key WebAuthn operator credential registry JSON (CAGE_WEBAUTHN_CREDENTIALS_JSON; POAM-2026-210). Must contain only public keys."
+  type        = string
+  default     = ""
+}
+
+variable "allow_uncommissioned_webauthn" {
+  description = "Opt-in non-production switch (POAM-2026-281) allowing empty webauthn_rp_id and webauthn_allowed_origins in staging when no browser approval UI / registered HTTPS domain exists. Refused in prod/production; requires both WebAuthn inputs to be empty."
+  type        = bool
+  default     = false
+}
+
+variable "backend_config_name" {
+  description = "GKE BackendConfig name binding Cloud Armor WAF to kubernetes_service.gateway (§5.4 / POAM-2026-275). Empty omits the annotation."
+  type        = string
+  default     = ""
+}

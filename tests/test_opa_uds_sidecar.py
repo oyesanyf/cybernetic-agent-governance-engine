@@ -581,11 +581,17 @@ class TestServerBoundPolicyPrecheckEndpoint:
     @pytest.mark.asyncio
     async def test_policy_precheck_binds_missing_trader_role_and_overrides_spoofed_senior(
         self,
+        monkeypatch: pytest.MonkeyPatch,
+        connected_evidence_sink: Any,
     ) -> None:
         """F-100: (a) honest caller omitting trader_role gets server-bound 'junior'
         and ALLOW on $1,000; (b) compromised caller spoofing trader_role='senior',
         approval_token, or semantic_score is overridden by bind_server_inputs()."""
         from config.settings import Config
+        from src.cage_finance.simulated_feeds import (
+            SimulatedMarketQuoteFeed,
+            SimulatedPortfolioNavSource,
+        )
         from src.cage_finance.tools.trade_inputs import (
             ServerTradeInputs,
             TradeInputResolver,
@@ -602,7 +608,12 @@ class TestServerBoundPolicyPrecheckEndpoint:
         resolvers = {
             **kernel_server_inputs(),
             "execute_trade": TradeInputResolver(
-                inputs=ServerTradeInputs(market_feed=None, nav_source=None),
+                inputs=ServerTradeInputs(
+                    market_feed=SimulatedMarketQuoteFeed(
+                        seed=7, publication_delay_ms=(10.0, 10.0)
+                    ),
+                    nav_source=SimulatedPortfolioNavSource(drawdown_pct=0.5),
+                ),
                 traders=TraderRoleBindings(),
             ),
         }
@@ -624,7 +635,21 @@ class TestServerBoundPolicyPrecheckEndpoint:
                 gov.validate_action = AsyncMock()
                 app = _build_identity_gated_governance_app()
 
+                import fakeredis.aioredis
+
+                from src.gateway.server.governance_middleware import governance_app
+                from tests.fixtures.enforcing_bootstrap import (
+                    install_hermetic_enforcing_bootstrap,
+                )
+
+                install_hermetic_enforcing_bootstrap(monkeypatch)
+                quarantine_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+                monkeypatch.setattr(
+                    "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+                    quarantine_redis,
+                )
                 with _installed_governor(gov):
+                    governance_app.state.redis = quarantine_redis
                     try:
                         # 1. Unauthenticated caller -> 403 before governor runs
                         async with httpx.AsyncClient(
@@ -756,9 +781,17 @@ class TestServerBoundPolicyPrecheckEndpoint:
         gov.govern.assert_not_awaited()
         gov.validate_action.assert_not_awaited()
 
+    @pytest.mark.covers(
+        "src.gateway.server.governance_middleware:PolicyPrecheckRequest._reject_blank_action#non-empty string",
+        "src.gateway.server.governance_middleware:_check_non_finite_recursive#contains non-finite float",
+        "src.gateway.server.governance_middleware:policy_precheck_endpoint#OPA policy-precheck engine error for action=",
+        "src.gateway.server.governance_middleware:policy_precheck_endpoint#if not rl_verdict.allowed:",
+    )
     @pytest.mark.asyncio
     async def test_policy_precheck_validation_rate_limit_and_fail_closed_matrix(
         self,
+        monkeypatch: pytest.MonkeyPatch,
+        connected_evidence_sink: Any,
     ) -> None:
         from src.gateway.governance.governor.governor import SymbolicGovernor
         from src.gateway.server.governance_middleware import PolicyPrecheckRequest
@@ -778,7 +811,21 @@ class TestServerBoundPolicyPrecheckEndpoint:
         gov.components = SimpleNamespace(opa=failing_opa)
         app = _build_identity_gated_governance_app()
 
+        import fakeredis.aioredis
+
+        from src.gateway.server.governance_middleware import governance_app
+        from tests.fixtures.enforcing_bootstrap import (
+            install_hermetic_enforcing_bootstrap,
+        )
+
+        install_hermetic_enforcing_bootstrap(monkeypatch)
+        quarantine_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        monkeypatch.setattr(
+            "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+            quarantine_redis,
+        )
         with _installed_governor(gov):
+            governance_app.state.redis = quarantine_redis
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app, client=(POD_IP, 50000)),
                 base_url=POD_BASE_URL,
@@ -788,14 +835,15 @@ class TestServerBoundPolicyPrecheckEndpoint:
                     "/governance/policy-precheck",
                     json={"action": "execute_trade", "params": {"amount": 10}},
                 )
-                assert r_err.status_code == 200
+                assert r_err.status_code == 503
                 body = r_err.json()
                 assert body == {
                     "schema_version": "1.0.0",
                     "action": "execute_trade",
-                    "decision": "DENY",
+                    "decision": "UNAVAILABLE",
                     "dry_run": True,
                     "advisory": True,
+                    "error": "policy_engine_unavailable",
                 }
                 for forbidden_key in (
                     "seal",
@@ -828,6 +876,12 @@ class TestServerBoundPolicyPrecheckEndpoint:
                 assert r_rl.status_code == 429
                 assert r_rl.headers["Retry-After"] == "4"
 
+    @pytest.mark.covers(
+        "src.governed_financial_advisor.infrastructure.gateway_client:GatewayClient.evaluate_policy_dry_run#if not clean_action:",
+        "src.governed_financial_advisor.infrastructure.gateway_client:GatewayClient.evaluate_policy_dry_run#policy-precheck returned malformed body",
+        "src.governed_financial_advisor.infrastructure.gateway_client:GatewayClient.evaluate_policy_dry_run#policy-precheck returned unknown decision",
+        "src.governed_financial_advisor.infrastructure.gateway_client:GatewayClient.evaluate_policy_dry_run#except Exception as exc:",
+    )
     @pytest.mark.asyncio
     async def test_gateway_client_dry_run_retries_503_and_fails_closed_on_bad_responses(
         self,

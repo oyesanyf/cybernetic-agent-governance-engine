@@ -598,6 +598,9 @@ def _live_registered_server_inputs() -> dict[str, frozenset[str]]:
         ) -> None:
             return None
 
+        async def verify_authz_immutable(self) -> None:
+            return None
+
         async def close(self) -> None:
             return None
 
@@ -956,7 +959,7 @@ def _build_metadata(region: str = "US_FED") -> dict[str, Any]:
     metadata = {
         "title": f"CAGE System Security Plan — {region}",
         "last-modified": _now_iso(),
-        "version": "4.1.0",
+        "version": "4.1.1",
         "oscal-version": "1.0.4",
         "props": props,
         "assurance-posture": posture.model_dump(mode="json"),

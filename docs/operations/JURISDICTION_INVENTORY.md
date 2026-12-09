@@ -41,18 +41,18 @@ All values verified by loading them through the threshold loader, `ControlRegist
 | | US_FED | EU_ECB | APAC_MAS |
 |---|---|---|---|
 | Consensus threshold (USD) | 10,000 | 7,500 | 8,500 |
-| CBF gamma / drawdown limit | 0.5 / 0.05 | 0.6 / 0.04 | 0.55 / 0.045 |
+| CBF gamma / drawdown limit | 0.5 / 0.05 | 0.5 / 0.04 | 0.5 / 0.045 |
 | STPA: UCA-5 drawdown % / UCA-6 max order fraction | 4.5 / 0.01 | 3.5 / 0.005 | 4.0 / 0.008 |
 | Min trade confidence | 0.95 | 0.97, warrant required | 0.96 |
 | Jurisdiction tiers | none | `fria` (CTRL_FRIA_006); refuses an enforcing start on the stub provider | none |
 | Kernel control IDs | 7 shared + `agentic_scope_statement` | 7 shared + CTRL_FRIA_006 | 7 shared |
-| HITL SLA at runtime | 4 h | 8 h | 12 h (see section 7) |
+| HITL SLA at runtime | 4.0 h internal SLA (`DeferQueue._DEFAULT_TTL`, `POAM-2026-129`) | 4.0 h internal SLA (`DeferQueue._DEFAULT_TTL`, `POAM-2026-129`) | 4.0 h internal SLA (`DeferQueue._DEFAULT_TTL`, `POAM-2026-129`) |
 | OSCAL profile | NIST SP 800-53 | EU AI Act | MAS FEAT |
 | Compliance-bridge control set | 14 | 8 | 7 |
-| Plugin compliance overlays | finance, healthcare, physical_ai | healthcare | healthcare |
+| Plugin compliance overlays | finance (`{}`), healthcare, physical_ai | healthcare | healthcare |
 
 - **Regional policy.** The only regional Rego is the US_FED test bundle under `compliance/postures/us_fed/opa/`. There is no EU or APAC Rego and no per-region OPA data (verified, `git ls-files`).
-- **The finance overlay redefines a kernel control.** Its US_FED overlay redefines `CTRL_FTRA_001`; see POAM-2026-121 and POAM-2026-123.
+- **Plugin overlays compose additively (`POAM-2026-121`, `POAM-2026-123` closed).** [`ControlRegistry`](../../src/gateway/governance/constants.py) fails closed with `ControlOverlayCollisionError` on undeclared control collisions, protected-field writes, or `_`-prefixed metadata overrides (`#888`, `8a6167b7`), and `src/cage_finance/config/compliance/US_FED_OVERLAY.json` no longer redefines `CTRL_FTRA_001` (`{}`).
 
 ## 3. Deployment profiles (`infra/targets/gcp-gke/`)
 
@@ -121,7 +121,7 @@ Read at `211f7155`, with routing verified by stubbing the model client. Every ro
 |---|---|---|---|---|
 | Agent execution (tool calls) | `VLLM_FAST_API_BASE`, `MODEL_FAST`: Qwen2.5-1.5B-Instruct on `vllm-service` | agent | a proposal, gated by the gateway | node build raises |
 | Agent reasoning | `VLLM_REASONING_API_BASE`, `MODEL_REASONING`: DeepSeek-R1-Distill-Llama-8B on `vllm-reasoning` | agent | a plan, dry-run by the gateway | the supervisor silently uses a mock model; other nodes raise |
-| Graph input and output rails (advisor process) | the advisor's `MODEL_FAST` on `VLLM_FAST_API_BASE`: the agent's execution model | agent environment | a verdict | input: refuse on `none` or judge failure. Output: has never put its question to a model, and always reads safe (POAM-2026-125) |
+| Graph input and output rails (advisor process) | the advisor's `MODEL_FAST` on `VLLM_FAST_API_BASE`: the agent's execution model | agent environment | a verdict | input: refuse on `none` or judge failure. Output: at `211f7155` did not put its question to a model and read safe (`POAM-2026-125`, later remediated in `#568`) |
 | Gateway rails and `verify_content_safety` | `GUARDRAILS_MODEL_NAME` = `served_model_fast`, on `vllm-service` | gateway | a verdict | refuse (POAM-2026-124 fix) |
 | Consensus critics | `CONSENSUS_<ROLE>_URL`, else the routed endpoint, else `VLLM_BASE_URL` (POAM-2026-127); model `CONSENSUS_<ROLE>_MODEL`, else `MODEL_*`, else `gemini-2.5-pro` | gateway | a verdict, parsed strictly | `none`: DENY at or above the threshold. No endpoint: ERROR, so escalate |
 | Compliance-bridge advisory and AARM narratives | `VLLM_BASE_URL`, `REMEDIATION_MODEL` = `served_model_fast` | bridge | a governance artifact, unparsed | `NOT_PERFORMED` or a template |
@@ -137,7 +137,7 @@ Read at `211f7155`, with routing verified by stubbing the model client. Every ro
 Each has a one-line POA&M entry except the stale numbers. Several are one class: declared, never consumed. A mechanical detector (declaration sites minus usage sites) is a candidate gate; it is not scheduled.
 
 - **Regional tier-1 keywords are not loaded (POAM-2026-128).** EU and APAC extras such as `BYPASS FRIA` are listed in the overlay files, but every region loads the same 14 global keywords (verified).
-- **Two HITL SLA sets (POAM-2026-129).** The runtime uses 4, 8 and 12 hours; the thresholds files say 4, 2 and 1, citing DORA and MAS FEAT. Which is intended is being established.
+- **Two HITL SLA sets (`POAM-2026-129`, closed `2026-12-08`).** Superseded: neither `4/2/1` nor `4/8/12` had a statutory hour basis, and runtime [`DeferQueue._DEFAULT_TTL`](../../src/gateway/governance/defer_queue.py#L88) runs uniformly at `4.0` h. `_hitl` duplicates in `config/thresholds/*_BASELINE.json` and `a98ecbc0:src/cage_finance/constants.py` were removed; `config/compliance/*_BASELINE.json` now unifies `sla_hours` at `4.0` (internal operational SLA matching `_DEFAULT_TTL`) while preserving distinct per-region legal citations (`NIST AI 600-1 §2.7`, `EU AI Act Art. 14` / `GDPR Art. 22(3)`, and `MAS FEAT Principle 7` / `Principle 10` / `Principle 11`).
 - **The EU and APAC compliance flags did in Terraform exactly what the NIST flag did (POAM-2026-130, remediated 2026-11-03 in #651),** although the EU flag's description claimed distinct effects (verified, grep) and the APAC flag's claimed Redis persistence that nothing set (POAM-2026-156 item 3). All three flags and `any_compliance_active` have been removed and replaced by `enforce_in_dev`, which decides only whether a `dev` plan turns on `local.enforcing_posture`; every `staging` and `prod` plan enforces by tier (POAM-2026-181).
 - **Placeholder image digests (POAM-2026-131).** Every profile except staging inherits `sha256:e3b0c442…`, the hash of empty input. That includes the three Binary-Authorization-enforcing prod profiles (verified). *Update 2026-10-30:* staging's own committed digests named `gcr.io/cage-reference/`, a registry that does not resolve, so no profile was deployable from the repository. Remediated on `refactor/render-image-digests`: no profile commits digests or a project ID, and `var.image_digests` has no default (see POAM-2026-131).
 - **No L4 in one EU zone (POAM-2026-132, closed 2026-10-29).** `europe-west1-d` offers neither L4 nor `g2-standard-8`, and `eu-dev` and `eu-prod` used to list it alongside per-zone `initial`/`min`/`max` counts that multiplied across zones. `eu-dev` and `eu-prod` now list only `europe-west1-b` and `-c`, every profile starts at `initial = 0` / `min = 0` with pool-wide `total_min_node_count` / `total_max_node_count` (`location_policy = "ANY"`), and `google_container_node_pool.gpu_nodes` refuses non-L4 zones at plan time.
@@ -154,6 +154,6 @@ Each has a one-line POA&M entry except the stale numbers. Several are one class:
 
 ## 9. Open questions
 
-1. Which HITL SLA do DORA and MAS FEAT actually require, if either sets one?
-2. Are the unread regional sections (`tier1_keywords`, `fria.*`, `feat.*`, `governance_controls.*`) meant to be loaded?
+1. **Closed (`POAM-2026-129`, `2026-12-08`):** Neither DORA, EU AI Act Art. 14, GDPR Art. 22(3), Fed SR 26-2 / NIST AI 600-1 §2.7, nor MAS FEAT prescribes a numeric AI-HITL hour deadline; unified on a `4.0` h internal operational SLA matching `DeferQueue._DEFAULT_TTL` with per-region legal bases.
+2. **Resolved (`PR 0 Item 5`, `2026-12-08`):** `feat.*`, `governance_controls.*`, `tier1_keywords`, and unread `fria.*` fields (`enabled`, `protected_characteristics`, bias thresholds) are non-runtime metadata and have been moved under `_documentation` across `config/thresholds/*_BASELINE.json`; only `fria.fria_reassessment_interval_days` stays top-level in `EU_ECB_BASELINE.json` because [`eu_ai_act.load_reassessment_interval_days()`](../../src/gateway/governance/jurisdiction/eu_ai_act/__init__.py#L54-L73) reads it at runtime, while regional `tier1_keywords` enforcement stays tracked in `POAM-2026-128`.
 3. Does any caller outside the repository use the standalone `nemo-guardrails` deployment? None inside it does.

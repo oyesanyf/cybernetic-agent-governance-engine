@@ -182,6 +182,7 @@ def is_workload_identity(urn: str) -> bool:
         or candidate.startswith("principal://agents.")
         or ".serviceaccount.identity.linkerd." in candidate
         or candidate.endswith(".svc.cluster.local")
+        or candidate.lower().endswith(".gserviceaccount.com")
         or bool(_LINKERD_IDENTITY.fullmatch(candidate))
     )
 
@@ -221,6 +222,18 @@ def validate_operator_identity_posture() -> None:
             raise RuntimeError(
                 f"FATAL [POAM-2026-196]: Invalid CAGE_OPERATOR_JWKS_URI: {exc}"
             ) from exc
+
+    from src.gateway.governance.webauthn_verifier import (
+        WebAuthnConfigError,
+        validate_configured_webauthn_env,
+    )
+
+    try:
+        validate_configured_webauthn_env()
+    except WebAuthnConfigError as exc:
+        raise RuntimeError(
+            f"FATAL [POAM-2026-210]: Invalid WebAuthn verifier configuration: {exc}"
+        ) from exc
 
 
 def _load_operator_jwks_by_kid() -> dict[str, Any]:
@@ -384,13 +397,23 @@ async def require_operator_identity(request: Request) -> OperatorPrincipal:
                 status_code=401,
                 detail=f"OIDC JWT validation failed: {err_reason}",
             )
-        jwt_sub = str(jwt_claims.get("sub", "")).strip()
-        if is_workload_identity(jwt_sub):
-            logger.warning("Rejected workload identity %r in OIDC sub claim", jwt_sub)
+        jwt_sub = str(jwt_claims.get("sub") or "").strip()
+        jwt_email = str(jwt_claims.get("email") or "").strip()
+        if is_workload_identity(jwt_sub) or (
+            jwt_email and is_workload_identity(jwt_email)
+        ):
+            rejected_id = (
+                jwt_email
+                if jwt_email
+                and is_workload_identity(jwt_email)
+                and not is_workload_identity(jwt_sub)
+                else jwt_sub
+            )
+            logger.warning("Rejected workload identity %r in OIDC claims", rejected_id)
             raise HTTPException(
                 status_code=403,
                 detail=(
-                    f"Workload identity '{jwt_sub}' cannot authenticate as a "
+                    f"Workload identity '{rejected_id}' cannot authenticate as a "
                     "human OIDC operator."
                 ),
             )
@@ -628,8 +651,6 @@ TRUSTED_AUDIT_PRODUCERS_ENV = "CAGE_TRUSTED_AUDIT_PRODUCERS"
 
 _DEFAULT_TRUSTED_INFRA_PRODUCERS: frozenset[str] = frozenset(
     {
-        "agentsight-daemon.governance-stack.serviceaccount.identity.linkerd.cluster.local",
-        "cage-agentsight-sa.governance-stack.serviceaccount.identity.linkerd.cluster.local",
         "cilium-monitor-exporter.kube-system.serviceaccount.identity.linkerd.cluster.local",
         "cilium-monitor-exporter.governance-stack.serviceaccount.identity.linkerd.cluster.local",
         "cage-lula-sa.governance-stack.serviceaccount.identity.linkerd.cluster.local",

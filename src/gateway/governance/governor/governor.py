@@ -41,13 +41,16 @@ from src.gateway.governance.classification_engine import (
 from src.gateway.governance.constants import ControlRegistry
 from src.gateway.governance.contracts import (
     GovernanceTier,
+    ServerInputUnavailableError,
     Violation,
     ViolationKind,
 )
 from src.gateway.governance.decisions import GovernanceDecision
 from src.gateway.governance.env_posture import is_enforcing
+from src.gateway.governance.governance_envelope import envelope_action_hash
 from src.gateway.governance.governor.approval import PostHitlApproval
 from src.gateway.governance.governor.errors import (
+    ApprovalSpendUnavailableError,
     DeferQueueUnavailableError,
     GovernanceDeferred,
     GovernanceError,
@@ -59,10 +62,11 @@ from src.gateway.governance.governor.pipeline import (
     Profile,
     Stage,
     StageContext,
+    plan_pipeline,
     resolve_claims,
     run_pipeline,
 )
-from src.gateway.governance.governor.sealing import run_sealed
+from src.gateway.governance.governor.sealing import SealedAction, run_sealed
 from src.gateway.governance.governor.server_inputs import (
     KERNEL_SERVER_INPUT_ACTIONS,
     KERNEL_SERVER_INPUT_KEYS,
@@ -228,6 +232,38 @@ class SymbolicGovernor:
                 emit_side_effects=False,
             )
 
+    def _server_input_unavailable_result(
+        self,
+        action: str,
+        params: dict[str, Any],
+        *,
+        profile: Profile,
+        exc: ServerInputUnavailableError,
+    ) -> tuple[Violation, PipelineResult]:
+        ctx = StageContext(action=action, params=params, profile=profile)
+        _claims, is_governed, _ro, _mut, plan = plan_pipeline(
+            self.stages, ctx, profile=profile
+        )
+        violation = Violation(
+            tier=exc.dependency,
+            code=exc.failure_code,
+            message=str(exc),
+            kind=ViolationKind.INFRASTRUCTURE,
+            infra_dependency=exc.dependency,
+            infra_error_code="server_input_unavailable",
+        )
+        result = PipelineResult(
+            violations=(violation,),
+            tier_failures=(),
+            opa_verdict=None,
+            ftra=None,
+            committed_stages=(),
+            plan=plan,
+            stage_outcomes=(),
+            governed=is_governed,
+        )
+        return violation, result
+
     async def _evaluate_dry_run(
         self,
         action: str,
@@ -236,9 +272,37 @@ class SymbolicGovernor:
         *,
         emit_side_effects: bool = True,
     ) -> dict[str, Any]:
-        params = await bind_server_inputs(
-            self._components.server_inputs, action, params
-        )
+        try:
+            params = await bind_server_inputs(
+                self._components.server_inputs, action, params
+            )
+        except ServerInputUnavailableError as exc:
+            _check_policy_pin(policy_version_id)
+            violation, infra_result = self._server_input_unavailable_result(
+                action, params, profile=Profile.DRY_RUN, exc=exc
+            )
+            if emit_side_effects:
+                await _trace(
+                    infra_result,
+                    action,
+                    Profile.DRY_RUN,
+                    "validate_action",
+                    InfrastructureOutcome.INFRASTRUCTURE_BLOCK,
+                )
+            await handle_infrastructure_block(
+                action,
+                params,
+                [violation],
+                [],
+                {"infra_error_code": exc.error_code},
+                emit_side_effects=emit_side_effects,
+            )
+        # The audit binding of the params the stages evaluate (server inputs
+        # bound) is attached to returned verdicts only (ALLOW, NARROW,
+        # REQUIRE_APPROVAL, DEFER) after run_pipeline(); computing it ahead of
+        # the stages would reject non-finite inputs (NaN/Inf) with
+        # SealCanonicalizationError before the confidence stage can emit a
+        # [CTRL_AGT_001] refusal receipt.
         with tracer.start_as_current_span("cage.validate_action") as span:
             span.set_attribute(OBSERVATION_TYPE, "span")
             span.set_attribute(OBSERVATION_NAME, "governance_validate")
@@ -270,6 +334,7 @@ class SymbolicGovernor:
                     "agent_id": current_client_identity() or "",
                     **_context_meta(result),
                     **_reliance_meta(result),
+                    "evaluated_action_hash": envelope_action_hash(action, params),
                 }
 
             violations = list(result.violations)
@@ -299,14 +364,17 @@ class SymbolicGovernor:
             )
 
             if classification.decision == GovernanceDecision.NARROW:
-                return await self._narrow_candidate(
-                    action,
-                    params,
-                    result,
-                    meta,
-                    t0,
-                    emit_side_effects=emit_side_effects,
-                )
+                return {
+                    **await self._narrow_candidate(
+                        action,
+                        params,
+                        result,
+                        meta,
+                        t0,
+                        emit_side_effects=emit_side_effects,
+                    ),
+                    "evaluated_action_hash": envelope_action_hash(action, params),
+                }
 
             if classification.decision == GovernanceDecision.REQUIRE_APPROVAL:
                 meta = await self._reverified_narrow_hint(
@@ -343,7 +411,11 @@ class SymbolicGovernor:
                 **handler_kwargs,
             )
             resolved = await verdict if inspect.isawaitable(verdict) else verdict
-            return {**resolved, **_context_meta(result)}
+            return {
+                **resolved,
+                **_context_meta(result),
+                "evaluated_action_hash": envelope_action_hash(action, params),
+            }
 
     async def _rebind(self, action: str, proposal: dict[str, Any]) -> dict[str, Any]:
         """A narrower's proposal with its server inputs resolved afresh.
@@ -380,7 +452,30 @@ class SymbolicGovernor:
             return without
         # The exact params the response names, server inputs re-bound so the
         # derived values describe the clamped request, not the original one.
-        verified = await self._rebind(action, proposal)
+        try:
+            verified = await self._rebind(action, proposal)
+        except ServerInputUnavailableError as exc:
+            violation, infra_result = self._server_input_unavailable_result(
+                action, proposal, profile=Profile.DRY_RUN, exc=exc
+            )
+            if emit_side_effects:
+                await _trace(
+                    infra_result,
+                    action,
+                    Profile.DRY_RUN,
+                    "validate_action",
+                    InfrastructureOutcome.INFRASTRUCTURE_BLOCK,
+                    narrower_present=True,
+                    clamped_params_valid=False,
+                )
+            await handle_infrastructure_block(
+                action,
+                proposal,
+                [violation],
+                [],
+                {"infra_error_code": exc.error_code},
+                emit_side_effects=emit_side_effects,
+            )
         ctx = StageContext(
             action=action, params=copy.deepcopy(verified), profile=Profile.DRY_RUN
         )
@@ -441,7 +536,32 @@ class SymbolicGovernor:
                 emit_side_effects=emit_side_effects,
                 evaluated_param_specs=self._components.evaluated_param_specs,
             )
-        verified = await self._rebind(action, proposal)  # the params the response names
+        try:
+            verified = await self._rebind(
+                action, proposal
+            )  # the params the response names
+        except ServerInputUnavailableError as exc:
+            violation, _infra_result = self._server_input_unavailable_result(
+                action, proposal, profile=Profile.DRY_RUN, exc=exc
+            )
+            if emit_side_effects:
+                await _trace(
+                    result,
+                    action,
+                    Profile.DRY_RUN,
+                    "validate_action",
+                    InfrastructureOutcome.INFRASTRUCTURE_BLOCK,
+                    narrower_present=True,
+                    clamped_params_valid=False,
+                )
+            await handle_infrastructure_block(
+                action,
+                proposal,
+                [violation],
+                [],
+                {"infra_error_code": exc.error_code},
+                emit_side_effects=emit_side_effects,
+            )
         ctx = StageContext(
             action=action, params=copy.deepcopy(verified), profile=Profile.DRY_RUN
         )
@@ -526,45 +646,61 @@ class SymbolicGovernor:
             **_reliance_meta(rerun),
         }
 
-    async def govern(self, tool_name: str, params: dict[str, Any]) -> str:
+    async def govern(self, tool_name: str, params: dict[str, Any]) -> SealedAction:
         """The committing run: commit phase 2 and seal, or refuse.
 
-        Returns the seal. When the run refuses with only NARROWABLE findings
-        and a narrower proposes clamped params, the seal covers *those*
-        params instead (see :meth:`_sealed_narrow`) and a NARROW receipt
-        names them. Any other refusal raises ``GovernanceError``.
+        Returns a :class:`~.sealing.SealedAction`: the seal and the evaluated
+        params it commits to. ``params`` is snapshotted on entry and the
+        action's server inputs are bound into the snapshot exactly once. The
+        result, the evaluated params, is what every stage evaluates, what the
+        seal's ``action_hash`` and the ``GOVERNANCE_DECISION`` event commit
+        to, what every refusal receipt and deferral snapshot names, and what
+        the caller must verify the seal against and actuate. Caller values
+        for server-owned keys never reach the seal or the evidence.
 
-        ``params`` is snapshotted on entry: the stages, the evidence event and
-        the seal all name that snapshot, never the caller's live dict. Without
-        it, a concurrent holder of the same dict could change a value during
-        the evidence-commit await, so the seal would name params no stage had
-        evaluated (issue #379). The stages get their own copy, as on the
-        narrow path, so a stage cannot mutate what is sealed either.
+        When the run refuses with only NARROWABLE findings and a narrower
+        proposes clamped params, the seal covers *those* params (server
+        inputs re-bound) instead (see :meth:`_sealed_narrow`), a NARROW
+        receipt names them, and the returned ``params`` are them. Any other
+        refusal raises ``GovernanceError``.
+
+        The snapshot keeps a concurrent holder of the caller's dict from
+        changing a value during the evidence-commit await, so the seal can
+        never name params no stage had evaluated (issue #379). The stages
+        get their own deep copy of the evaluated params, as on the narrow
+        path, so a stage cannot mutate what is sealed either. If a server
+        input cannot be bound, no evaluated params exist: the
+        infrastructure block names the snapshot.
         """
         with online_governance_scope(True):
-            sealed = copy.deepcopy(params)
+            snapshot = copy.deepcopy(params)
             with tracer.start_as_current_span("symbolic_governor.govern") as span:
                 span.set_attribute(OBSERVATION_TYPE, "span")
                 span.set_attribute(OBSERVATION_NAME, "governance_evaluation")
                 span.set_attribute(SPAN_ATTR_GOVERNANCE_TOOL, tool_name)
 
-                eval_params = await bind_server_inputs(
-                    self._components.server_inputs,
-                    tool_name,
-                    copy.deepcopy(sealed),
-                )
+                try:
+                    evaluated = await bind_server_inputs(
+                        self._components.server_inputs, tool_name, snapshot
+                    )
+                except ServerInputUnavailableError as exc:
+                    await self._block_unbound(
+                        tool_name, snapshot, exc, profile=Profile.FULL, path="govern"
+                    )
                 ctx = StageContext(
-                    action=tool_name, params=eval_params, profile=Profile.FULL
+                    action=tool_name,
+                    params=copy.deepcopy(evaluated),
+                    profile=Profile.FULL,
                 )
                 result, seal = await run_sealed(
                     self.stages,
                     ctx,
-                    sealed,
+                    evaluated,
                     path="govern",
                     settlements=self._settlements,
                 )
                 if seal is None:
-                    seal = await self._sealed_narrow(tool_name, sealed, result)
+                    sealed = await self._sealed_narrow(tool_name, evaluated, result)
                 else:
                     await _trace(
                         result,
@@ -574,13 +710,54 @@ class SymbolicGovernor:
                         GovernanceDecision.ALLOW,
                         seal=seal,
                     )
+                    sealed = SealedAction(tool_name, seal, evaluated)
                 span.set_attribute("cage.seal_issued", True)
                 span.set_attribute("cage.verdict", GovernanceDecision.ALLOW)
-                return seal
+                return sealed
+
+    async def _block_unbound(
+        self,
+        action: str,
+        snapshot: dict[str, Any],
+        exc: ServerInputUnavailableError,
+        *,
+        profile: Profile,
+        path: str,
+        meta: Mapping[str, Any] | None = None,
+    ) -> NoReturn:
+        """Block a committing run whose server inputs could not be bound.
+
+        No evaluated params exist, so the ``INFRASTRUCTURE_BLOCK`` record
+        names the snapshot of the caller's params. Nothing was evaluated,
+        committed or sealed, and no approval is spent (POAM-2026-233).
+        """
+        violation, infra_result = self._server_input_unavailable_result(
+            action, snapshot, profile=profile, exc=exc
+        )
+        await _trace(
+            infra_result,
+            action,
+            profile,
+            path,
+            InfrastructureOutcome.INFRASTRUCTURE_BLOCK,
+        )
+        await handle_infrastructure_block(
+            action,
+            snapshot,
+            [violation],
+            [],
+            {**(meta or {}), "infra_error_code": exc.error_code},
+        )
+        raise GovernanceInfrastructureError(
+            f"handle_infrastructure_block returned without raising; blocking {action}",
+            dependency=exc.dependency,
+            failure_code=exc.failure_code,
+            error_code=exc.error_code,
+        )  # fail closed
 
     async def _sealed_narrow(
         self, action: str, params: dict[str, Any], result: PipelineResult
-    ) -> str:
+    ) -> SealedAction:
         """Seal a narrower's proposal in the committing path, or deny.
 
         proof/model.py NARROW: (a) every violation NARROWABLE and (b) a
@@ -589,6 +766,12 @@ class SymbolicGovernor:
         The re-run is never classified, so the narrower runs once. The NARROW
         receipt is stored inside that run's ``ReservationScope``: if it
         cannot be stored, the commits are rolled back and the request denied.
+
+        ``params`` are the original run's evaluated params: the
+        classification and every refusal of the original run name them.
+        Returns the :class:`~.sealing.SealedAction` naming the clamped params
+        with their server inputs re-bound, which the re-run evaluated and the
+        seal commits to.
         """
         if self._blocks_on_infrastructure(result):
             await _trace(
@@ -631,7 +814,28 @@ class SymbolicGovernor:
                 evaluated_param_specs=self._components.evaluated_param_specs,
             )
         # The exact params the seal and receipt name, server inputs re-bound.
-        narrowed = await self._rebind(action, proposal)
+        try:
+            narrowed = await self._rebind(action, proposal)
+        except ServerInputUnavailableError as exc:
+            violation, _infra_result = self._server_input_unavailable_result(
+                action, proposal, profile=Profile.FULL, exc=exc
+            )
+            await _trace(
+                result,
+                action,
+                Profile.FULL,
+                "govern_narrow",
+                InfrastructureOutcome.INFRASTRUCTURE_BLOCK,
+                narrower_present=True,
+                clamped_params_valid=False,
+            )
+            await handle_infrastructure_block(
+                action,
+                proposal,
+                [violation],
+                [],
+                {"infra_error_code": exc.error_code},
+            )
 
         async def _deliver(seal: str) -> None:
             await issue_narrow_receipt(
@@ -699,7 +903,7 @@ class SymbolicGovernor:
                 f"handle_deny returned without raising; refusing {action}"
             )  # fail closed
         span.set_attribute("cage.verdict", GovernanceDecision.NARROW)
-        return seal
+        return SealedAction(action, seal, narrowed)
 
     async def revalidate_post_hitl(
         self,
@@ -707,34 +911,55 @@ class SymbolicGovernor:
         params: dict[str, Any],
         *,
         approval: PostHitlApproval,
-        rebind_inputs: bool = False,
-    ) -> str:
+    ) -> SealedAction:
         """The post-approval committing run: POST_HITL commit + seal, or not.
 
         ``approval`` is the verified, unspent human approval
-        (:class:`~.approval.PostHitlApproval`). When ``rebind_inputs=True``,
-        server-owned keys (e.g., quote staleness, drawdown, portfolio NAV) are
-        resolved afresh via :func:`bind_server_inputs` before ``OpaStage`` and
-        phase-2 barriers execute, preventing stale telemetry across the human
-        review window. The run decides first and spends second:
+        (:class:`~.approval.PostHitlApproval`). ``params`` is snapshotted and
+        the action's server inputs (e.g. quote staleness, drawdown, portfolio
+        NAV, the trader's role) are bound into the snapshot exactly once,
+        afresh, under the verified approval, so no telemetry goes stale
+        across the human review window. The result, the evaluated params, is
+        what every stage evaluates, what the seal and every refusal or
+        deferral record name, what the approval's coverage is checked
+        against, and what the returned :class:`~.sealing.SealedAction`
+        carries. If a server input cannot be bound, no evaluated params
+        exist and the records name the snapshot.
 
-        * **ALLOW** — the run is clean; ``approval.spend()`` consumes the
-          approval atomically inside the run's ``ReservationScope``, before
-          the seal is minted. If it was already spent (a replay or a
-          concurrent redemption won), the run is refused
-          ``[APPROVAL_NOT_REDEEMABLE]``, nothing is sealed and every commit
-          rolls back: at most one redemption seals.
+        An approval is consumed only by a run that seals exactly the params
+        it covers. Coverage is evaluated against the evaluated (sealed)
+        params, before any stage runs (``approval.covers``) and again inside
+        the compare-and-swap that consumes the approval (``approval.spend``).
+        There is no second server-input lookup. A refused run burns the
+        approval through the same coverage-checked ``spend`` (DENY below), so
+        only an approval that covers its evaluated params; it never seals.
+
+        The run decides first and spends second:
+
+        * **NOT COVERED** — the approval does not cover the evaluated params
+          (the request, or a server-bound input such as the trader's role,
+          differs from what was approved). The run is refused
+          ``[APPROVAL_NOT_REDEEMABLE]`` before any stage runs; nothing is
+          committed or sealed, and the approval is **not** spent.
+        * **ALLOW** — the run is clean; ``approval.spend(evaluated)`` consumes
+          the approval atomically inside the run's ``ReservationScope``,
+          before the seal is minted. If it was already spent (a replay or a
+          concurrent redemption won) or no longer covers the evaluated
+          params, the run is refused ``[APPROVAL_NOT_REDEEMABLE]``, nothing
+          is sealed and every commit rolls back: at most one redemption seals.
         * **DEFER** — the only findings are ``RELIANCE_INELIGIBLE`` (a
           warranted norm lost its warrant while the human decided). Nothing
           is sealed or committed, and the approval is **not** spent: the
           deferral is hash-chained naming it, and
           :class:`~.errors.GovernanceDeferred` is raised. The same approval
           redeems once the warrant is eligible again (POAM-2026-104).
-        * **INFRASTRUCTURE_BLOCK** — an authority is unreachable or returns an
-          undecodable reply without any HARD policy breach. Nothing is sealed
-          or committed, and the approval is **not** spent (POAM-2026-233).
-        * **DENY** — any other finding. The approval is spent, then the run
-          is refused, so the operator must approve a fresh request.
+        * **INFRASTRUCTURE_BLOCK** — an authority (or a server-input source)
+          is unreachable or returns an undecodable reply without any HARD
+          policy breach. Nothing is sealed or committed, and the approval is
+          **not** spent (POAM-2026-233).
+        * **DENY** — any other finding. The approval is spent (it covers the
+          evaluated params), then the run is refused, so the operator must
+          approve a fresh request.
 
         The approval covers only the context it was given against
         (``approval.barrier_preview``, bound into every ``ApprovalRecord`` by
@@ -754,15 +979,21 @@ class SymbolicGovernor:
         ``[APPROVAL_CONTEXT_DRIFT]``, and a HARD finding (an authority that
         now refuses, or is unreachable) denies.
         """
-        sealed = copy.deepcopy(params)
-        if rebind_inputs:
-            with (
-                online_governance_scope(True),
-                verified_post_hitl_approval(approval.approval_id),
-            ):
-                sealed = await bind_server_inputs(
-                    self._components.server_inputs, action, sealed
+        snapshot = copy.deepcopy(params)
+        bound: dict[str, Any] | ServerInputUnavailableError
+        with (
+            online_governance_scope(True),
+            verified_post_hitl_approval(approval.approval_id),
+        ):
+            try:
+                bound = await bind_server_inputs(
+                    self._components.server_inputs, action, snapshot
                 )
+            except ServerInputUnavailableError as exc:
+                bound = exc
+        # What the refusals ahead of the binding check name: the evaluated
+        # params, or the snapshot when no evaluated params exist.
+        named = snapshot if isinstance(bound, ServerInputUnavailableError) else bound
         with tracer.start_as_current_span(
             "symbolic_governor.revalidate_post_hitl"
         ) as span:
@@ -772,7 +1003,10 @@ class SymbolicGovernor:
             span.set_attribute(
                 "toctou.revalidation.scope", "opa+warrant+revalidated+phase2"
             )
-            span.set_attribute("toctou.server_inputs_rebound", rebind_inputs)
+            span.set_attribute(
+                "toctou.server_inputs_rebound",
+                not isinstance(bound, ServerInputUnavailableError),
+            )
             span.set_attribute("toctou.approval_id", approval.approval_id)
             span.set_attribute(
                 "toctou.approved_holds",
@@ -781,10 +1015,10 @@ class SymbolicGovernor:
             try:
                 approved = _parse_barrier_snapshot(approval.barrier_preview)
             except ValueError:
-                await _spend_refused(approval)
+                await _spend_refused(approval, named)
                 await handle_deny(
                     action,
-                    sealed,
+                    named,
                     [
                         _approval_drift(
                             f"unrecognised approval snapshot {approval.barrier_preview!r}"
@@ -802,13 +1036,13 @@ class SymbolicGovernor:
             span.set_attribute(
                 "toctou.approved_barrier_preview", approved.value if approved else ""
             )
-            if not self._is_governed_action(action, sealed):
+            if not self._is_governed_action(action, named):
                 # POST_HITL re-runs only claimed barriers; with none there is
                 # nothing to re-verify, so the approval cannot be honoured.
-                await _spend_refused(approval)
+                await _spend_refused(approval, named)
                 await handle_deny(
                     action,
-                    sealed,
+                    named,
                     [_UNGOVERNED_POST_HITL],
                     [],
                     {},
@@ -819,35 +1053,128 @@ class SymbolicGovernor:
                 raise GovernanceError(
                     f"no tier governs {action}; post-HITL re-validation refused"
                 )
-            with (
-                online_governance_scope(True),
-                verified_post_hitl_approval(approval.approval_id),
-            ):
-                eval_params = (
-                    copy.deepcopy(sealed)
-                    if rebind_inputs
-                    else await bind_server_inputs(
-                        self._components.server_inputs,
-                        action,
-                        copy.deepcopy(sealed),
-                    )
+            if isinstance(bound, ServerInputUnavailableError):
+                span.set_attribute("toctou.approval_spent", False)
+                await self._block_unbound(
+                    action,
+                    snapshot,
+                    bound,
+                    profile=Profile.POST_HITL,
+                    path="revalidate_post_hitl",
+                    meta={"approval_id": approval.approval_id},
                 )
+            evaluated = bound
+            if not _approval_covers(approval, evaluated):
+                # The approval did not authorise these evaluated params; it
+                # stays unspent and nothing runs.
+                span.set_attribute("toctou.approval_covers", False)
+                span.set_attribute("toctou.approval_spent", False)
+                await handle_deny(
+                    action,
+                    evaluated,
+                    [_approval_not_covering(approval.approval_id)],
+                    [],
+                    {"approval_id": approval.approval_id},
+                    evaluated_param_specs=self._components.evaluated_param_specs,
+                    evaluated_stages=(),
+                    skipped_stages=tuple(s.name for s in self.stages),
+                )
+                raise GovernanceError(
+                    f"handle_deny returned without raising; refusing {action}"
+                )  # fail closed
+            span.set_attribute("toctou.approval_covers", True)
             ctx = StageContext(
                 action=action,
-                params=eval_params,
+                params=copy.deepcopy(evaluated),
                 profile=Profile.POST_HITL,
                 approved_holds=approval.approved_holds,
             )
+
+            async def _admit() -> bool:
+                # Spent only iff the approval covers exactly the params sealed.
+                return await approval.spend(copy.deepcopy(evaluated))
+
             # The approval is spent only by the run it authorises: admit()
             # runs after every stage passed and before the seal is minted.
-            result, seal = await run_sealed(
-                self.stages,
-                ctx,
-                sealed,
-                path="revalidate_post_hitl",
-                settlements=self._settlements,
-                admit=approval.spend,
-            )
+            try:
+                result, seal = await run_sealed(
+                    self.stages,
+                    ctx,
+                    evaluated,
+                    path="revalidate_post_hitl",
+                    settlements=self._settlements,
+                    admit=_admit,
+                )
+            except ApprovalSpendUnavailableError as exc:
+                span.set_attribute("toctou.approval_spent", False)
+                trace_result = exc.pipeline_result
+                if not isinstance(trace_result, PipelineResult):
+                    _c, is_gov, _ro, _mut, plan = plan_pipeline(
+                        self.stages, ctx, profile=Profile.POST_HITL
+                    )
+                    trace_result = PipelineResult(
+                        violations=(),
+                        tier_failures=(),
+                        opa_verdict=None,
+                        ftra=None,
+                        committed_stages=(),
+                        plan=plan,
+                        stage_outcomes=(),
+                        governed=is_gov,
+                    )
+                await _trace(
+                    trace_result,
+                    action,
+                    Profile.POST_HITL,
+                    "revalidate_post_hitl",
+                    InfrastructureOutcome.INFRASTRUCTURE_BLOCK,
+                )
+                await handle_infrastructure_block(
+                    action,
+                    evaluated,
+                    [
+                        Violation(
+                            tier="defer_queue",
+                            code="DEFER_QUEUE_UNAVAILABLE",
+                            message=str(exc),
+                            kind=ViolationKind.INFRASTRUCTURE,
+                            infra_dependency="defer_queue",
+                            infra_error_code="defer_queue_unavailable",
+                        )
+                    ],
+                    [],
+                    {"approval_id": approval.approval_id},
+                )
+            except GovernanceInfrastructureError as exc:
+                if isinstance(exc.__cause__, ApprovalSpendUnavailableError):
+                    span.set_attribute("toctou.approval_spent", False)
+                    cause_exc = exc.__cause__
+                    trace_result = cause_exc.pipeline_result
+                    if isinstance(trace_result, PipelineResult):
+                        await _trace(
+                            trace_result,
+                            action,
+                            Profile.POST_HITL,
+                            "revalidate_post_hitl",
+                            InfrastructureOutcome.INFRASTRUCTURE_BLOCK,
+                        )
+                    await handle_infrastructure_block(
+                        action,
+                        evaluated,
+                        [
+                            Violation(
+                                tier="defer_queue",
+                                code="DEFER_QUEUE_UNAVAILABLE",
+                                message=f"{cause_exc}; {exc}",
+                                kind=ViolationKind.INFRASTRUCTURE,
+                                infra_dependency="defer_queue",
+                                infra_error_code="defer_queue_unavailable",
+                            )
+                        ],
+                        [],
+                        {"approval_id": approval.approval_id},
+                    )
+                raise
             if result.barrier_outcome is not None:
                 span.set_attribute(
                     "toctou.barrier_outcome", result.barrier_outcome.value
@@ -862,7 +1189,7 @@ class SymbolicGovernor:
                     GovernanceDecision.ALLOW,
                     seal=seal,
                 )
-                return seal
+                return SealedAction(action, seal, evaluated)
             if not result.violations:
                 # Clean, but the approval could not be spent: replayed, lost a
                 # concurrent redemption, expired or no longer covering.
@@ -876,7 +1203,7 @@ class SymbolicGovernor:
                 )
                 await handle_deny(
                     action,
-                    sealed,
+                    evaluated,
                     [_approval_not_redeemable(approval.approval_id)],
                     [],
                     {"approval_id": approval.approval_id},
@@ -900,7 +1227,7 @@ class SymbolicGovernor:
                     "revalidate_post_hitl",
                     InfrastructureOutcome.INFRASTRUCTURE_BLOCK,
                 )
-                await _block_infrastructure(action, sealed, result)
+                await _block_infrastructure(action, evaluated, result)
             if self._defers_on_reliance(result):
                 span.set_attribute("toctou.approval_spent", False)
                 await _trace(
@@ -912,7 +1239,7 @@ class SymbolicGovernor:
                 )
                 await handle_post_hitl_defer(
                     action,
-                    sealed,
+                    evaluated,
                     list(result.violations),
                     dict(_RELIANCE_DEFER_META),
                     approval_id=approval.approval_id,
@@ -920,7 +1247,7 @@ class SymbolicGovernor:
                     barrier_preview=approval.barrier_preview,
                     reliance=result.reliance,
                 )
-            await _spend_refused(approval)
+            await _spend_refused(approval, evaluated)
             span.set_attribute("toctou.approval_spent", True)
             await _trace(
                 result,
@@ -935,7 +1262,7 @@ class SymbolicGovernor:
             ):
                 await _deny_drift(
                     action,
-                    sealed,
+                    evaluated,
                     result,
                     approved,
                     evaluated_param_specs=self._components.evaluated_param_specs,
@@ -943,14 +1270,14 @@ class SymbolicGovernor:
             if unapproved := _unapproved_holds(result):
                 await _deny_unapproved_holds(
                     action,
-                    sealed,
+                    evaluated,
                     result,
                     unapproved,
                     evaluated_param_specs=self._components.evaluated_param_specs,
                 )
             await _deny(
                 action,
-                sealed,
+                evaluated,
                 result,
                 evaluated_param_specs=self._components.evaluated_param_specs,
             )
@@ -969,6 +1296,13 @@ class SymbolicGovernor:
         without a HARD finding is a DEFER; a HARD finding still denies.
         """
         return self._components.classifier.defers_on_reliance(result.violations)
+
+    def held_receipt(self, seal: str, tier: str) -> Any | None:
+        """Return the held ``CommitReceipt.token`` for ``tier`` behind ``seal`` before settlement."""
+        for held in self._settlements.peek(seal):
+            if held.stage.name == tier:
+                return held.receipt.token
+        return None
 
     async def settle(self, seal: str, *, executed: bool) -> list[Violation]:
         """Settle the phase-2 commits behind ``seal`` after the sealed action.
@@ -1014,9 +1348,36 @@ class SymbolicGovernor:
         NARROW proposal is re-verified and no approval token is parked.
         Params are bound as in :meth:`validate_action`.
         """
-        params = await bind_server_inputs(
-            self._components.server_inputs, tool_name, params
-        )
+        try:
+            params = await bind_server_inputs(
+                self._components.server_inputs, tool_name, params
+            )
+        except ServerInputUnavailableError as exc:
+            with tracer.start_as_current_span("symbolic_governor.verify") as span:
+                span.set_attribute(OBSERVATION_TYPE, "span")
+                span.set_attribute(OBSERVATION_NAME, "governance_simulation")
+                span.set_attribute(SPAN_ATTR_GOVERNANCE_TOOL, tool_name)
+                violation = Violation(
+                    tier=exc.dependency,
+                    code=exc.failure_code,
+                    message=str(exc),
+                    kind=ViolationKind.INFRASTRUCTURE,
+                )
+                infra_decision = InfrastructureOutcome.INFRASTRUCTURE_BLOCK
+                span.set_attribute("cage.verdict", infra_decision.value)
+                span.set_attribute(
+                    "cage.governance.violation_codes",
+                    [f"{violation.tier}/{violation.code}"],
+                )
+                return {
+                    "decision": infra_decision,
+                    "violations": [violation],
+                    "tier_failures": [],
+                    "opa_results": None,
+                    "pending_payload": None,
+                    "ftra_boundary_result": None,
+                    "tier_violations": [violation],
+                }
         with tracer.start_as_current_span("symbolic_governor.verify") as span:
             span.set_attribute(OBSERVATION_TYPE, "span")
             span.set_attribute(OBSERVATION_NAME, "governance_simulation")
@@ -1094,6 +1455,34 @@ def _approval_not_redeemable(approval_id: str) -> Violation:
     )
 
 
+def _approval_not_covering(approval_id: str) -> Violation:
+    return Violation(
+        tier="kernel",
+        code=APPROVAL_NOT_REDEEMABLE,
+        kind=ViolationKind.HARD,
+        message=(
+            f"[{APPROVAL_NOT_REDEEMABLE}] approval {approval_id!r} does not cover "
+            "the evaluated params (the request or a server-bound input differs "
+            "from what was approved); nothing ran and the approval was not spent"
+        ),
+    )
+
+
+def _approval_covers(approval: PostHitlApproval, evaluated: dict[str, Any]) -> bool:
+    """``approval.covers`` over a copy of the evaluated params; an error is ``False``.
+
+    The copy keeps a misbehaving matcher from changing the params the run
+    evaluates and seals.
+    """
+    try:
+        return bool(approval.covers(copy.deepcopy(evaluated)))
+    except Exception as exc:  # a raising matcher never authorises
+        logger.warning(
+            "approval %s coverage check raised: %s", approval.approval_id, exc
+        )
+        return False
+
+
 #: Classification metadata of a warrant-ineligible DEFER (``handle_defer``
 #: maps it to ``DeferReason.WARRANT_INELIGIBLE``).
 _RELIANCE_DEFER_META: dict[str, Any] = {
@@ -1142,17 +1531,21 @@ async def _defer_commit(
     )
 
 
-async def _spend_refused(approval: PostHitlApproval) -> None:
+async def _spend_refused(approval: PostHitlApproval, params: dict[str, Any]) -> None:
     """Spend the approval of a run about to be refused (DENY burns it).
 
-    Best effort: the run is refused either way, so a failed spend only
-    leaves an approval that the committing run's own spend would still
-    re-check before any seal.
+    ``params`` are the run's evaluated params (the snapshot only when the
+    binding itself failed): the approval is consumed only if it covers them,
+    since an approval that does not cover the refused request did not
+    authorise it. Best effort: the run is refused either way, so a failed
+    spend only leaves an approval that the committing run's own spend would
+    still re-check before any seal.
     """
     try:
-        if not await approval.spend():
+        if not await approval.spend(copy.deepcopy(params)):
             logger.info(
-                "approval %s was already spent when its run was refused",
+                "approval %s was already spent, or does not cover the request, "
+                "when its run was refused",
                 approval.approval_id,
             )
     except Exception as exc:  # the refusal stands regardless
@@ -1170,12 +1563,13 @@ def _parse_barrier_snapshot(
     return None if value is None else BarrierPreview(value)
 
 
-def _approval_drift(detail: str) -> Violation:
+def _approval_drift(detail: str, *, quarantine_trigger: Any = None) -> Violation:
     return Violation(
         tier="kernel",
         code=APPROVAL_CONTEXT_DRIFT,
         kind=ViolationKind.HARD,
         message=f"[{APPROVAL_CONTEXT_DRIFT}] {detail}",
+        quarantine_trigger=quarantine_trigger,
     )
 
 
@@ -1185,14 +1579,7 @@ def _stage_coverage_kwargs(result: PipelineResult) -> dict[str, Any]:
     for stage_name, stage_outcome in result.stage_outcomes:
         if stage_outcome == "PASS":
             evaluated.append((stage_name, "PASS"))
-            continue
-        stage_v = [
-            v
-            for v in result.violations
-            if v.tier.lower() == stage_name.lower()
-            or (stage_name == "opa" and v.code.startswith("OPA_"))
-        ]
-        if stage_v and all(v.kind == ViolationKind.INFRASTRUCTURE for v in stage_v):
+        elif stage_name in result.infra_only_stages:
             evaluated.append((stage_name, "INFRASTRUCTURE"))
         else:
             evaluated.append((stage_name, stage_outcome))
@@ -1223,9 +1610,18 @@ async def _deny_drift(
         (v.message for v in result.violations if v.kind == ViolationKind.HARD),
         "phase-2 barriers refused",
     )
+    cause_quarantine = next(
+        (
+            v.quarantine_trigger
+            for v in result.violations
+            if v.kind == ViolationKind.HARD and v.quarantine_trigger is not None
+        ),
+        None,
+    )
     drift = _approval_drift(
         f"approved against barrier preview {approved.value}, but the committing "
-        f"run's barriers now refuse: {cause}"
+        f"run's barriers now refuse: {cause}",
+        quarantine_trigger=cause_quarantine,
     )
     await handle_deny(
         action,

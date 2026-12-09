@@ -190,8 +190,8 @@ class TestLiveRepositoryStubGate:
         unique_names = set(re.findall(r"lula-validation-[a-z0-9_-]*\.yaml", readme))
         disk_names = {p.name for p in LULA_DIR.glob("lula-validation-*.yaml")}
         assert unique_names == disk_names
-        assert "**8 Active (US_FED scope):**" in readme
-        assert "**5 Remaining Unverified / Planned (US_FED scope):**" in readme
+        assert "**6 Active (US_FED scope):**" in readme
+        assert "**7 Remaining Unverified / Planned (US_FED scope):**" in readme
         assert "compliance/lula/.stub-baseline" in readme
 
 
@@ -675,7 +675,7 @@ class TestPoamReferenceLoader:
                 """\
                 | ID | Control | Description |
                 |---|---|---|
-                | AI600-005 | §2.5 | Tracks `lula-validation-ai600-human-ai-config.yaml` |
+                | AI600-005 | §2.7 | Tracks `lula-validation-ai600-human-ai-config.yaml` |
                 | **EU-006** | GDPR Art. 22 | Tracks `lula-validation-gdpr-art22.yaml` |
                 """
             ),
@@ -862,24 +862,21 @@ class TestNothingSkippedSilently:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         poam = self._valid_corpus(tmp_path)
-        (tmp_path / "assessment-results.yaml").write_text(
-            "assessment-results: {}\n", encoding="utf-8"
-        )
         (tmp_path / "drafts").mkdir()
         (tmp_path / "schemas").mkdir()
         assert self._run(tmp_path, poam) == 0
         assert (
             "Not scanned (declared non-manifest entries): "
-            "assessment-results.yaml, drafts/, schemas/" in capsys.readouterr().out
+            "drafts/, schemas/" in capsys.readouterr().out
         )
 
     def test_live_repository_has_no_unrecognized_entries(self) -> None:
         assert gate.unrecognized_entries(LULA_DIR) == []
         assert gate.declared_entries(LULA_DIR) == [
-            "assessment-results.yaml",
             "drafts/",
             "schemas/",
         ]
+        assert not (LULA_DIR / "assessment-results.yaml").exists()
 
 
 class TestLulaSspStatusParity:

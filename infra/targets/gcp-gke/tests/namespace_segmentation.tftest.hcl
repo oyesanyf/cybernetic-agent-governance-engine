@@ -18,6 +18,12 @@
 # policy-verdict logging.
 
 mock_provider "google" {
+  mock_data "google_monitoring_notification_channel" {
+    defaults = {
+      enabled = true
+      name    = "projects/cage-test-project/notificationChannels/12345"
+    }
+  }
   mock_resource "google_container_cluster" {
     override_during = plan
     defaults = {
@@ -64,8 +70,15 @@ variables {
   authorized_networks = [{ cidr = "203.0.113.7/32", display_name = "test" }]
   enforce_in_dev      = false
 
-  langfuse_compliance_public_key = "fake-compliance-public-key"
-  langfuse_compliance_secret_key = "fake-compliance-secret-key"
+  langfuse_compliance_public_key    = "fake-compliance-public-key"
+  langfuse_compliance_secret_key    = "fake-compliance-secret-key"
+  trusted_operator_identities       = ["risk-officer-1@hitl-test.internal", "risk-officer-2@hitl-test.internal"]
+  operator_oidc_issuer              = "https://idp.hitl-test.internal"
+  operator_oidc_audience            = "cage-compliance-bridge"
+  operator_jwks_uri                 = "https://idp.hitl-test.internal/.well-known/jwks.json"
+  operator_webauthn_rp_id           = "console.hitl-test.internal"
+  operator_webauthn_allowed_origins = ["https://console.hitl-test.internal"]
+  live_test_operator_principals     = ["user:qa-operator@hitl-test.internal"]
 }
 
 run "per_workload_network_policy_segmentation" {
@@ -77,7 +90,6 @@ run "per_workload_network_policy_segmentation" {
     image_digests = {
       "gateway"                    = "registry.invalid/cage-test/gateway@sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
       "opa"                        = "registry.invalid/cage-test/opa@sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-      "agentsight-ui"              = "registry.invalid/cage-test/agentsight-ui@sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
       "langfuse"                   = "registry.invalid/cage-test/langfuse@sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
       "langfuse-worker"            = "registry.invalid/cage-test/langfuse-worker@sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
       "cloud-sql-proxy"            = "registry.invalid/cage-test/cloud-sql-proxy@sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
@@ -284,8 +296,8 @@ run "per_workload_network_policy_segmentation" {
 
   assert {
     condition = (
-      kubernetes_service_account.workload["agentsight_ui"].metadata[0].name == "cage-agentsight-ui-sa" &&
-      length(coalesce(kubernetes_service_account.workload["agentsight_ui"].metadata[0].annotations, tomap({}))) == 0 &&
+      !contains(keys(kubernetes_service_account.workload), "agentsight_ui") &&
+      !contains(local.required_image_digests, "agentsight-ui") &&
       kubernetes_service_account.workload["clickhouse_keeper"].metadata[0].name == "cage-clickhouse-keeper-sa" &&
       length(coalesce(kubernetes_service_account.workload["clickhouse_keeper"].metadata[0].annotations, tomap({}))) == 0 &&
       kubernetes_service_account.workload["inference_stub"].metadata[0].name == "cage-inference-stub-sa" &&
@@ -293,7 +305,7 @@ run "per_workload_network_policy_segmentation" {
       kubernetes_service_account.workload["gateway_canary"].metadata[0].name == "cage-gateway-canary-sa" &&
       length(coalesce(kubernetes_service_account.workload["gateway_canary"].metadata[0].annotations, tomap({}))) == 0
     )
-    error_message = "agentsight_ui, clickhouse_keeper, inference_stub, and gateway_canary must run under dedicated KSAs with zero Workload Identity GSA annotation"
+    error_message = "clickhouse_keeper, inference_stub, and gateway_canary must run under dedicated KSAs with zero Workload Identity GSA annotation, and retired agentsight_ui/agentsight-ui must be absent (POAM-2026-193)"
   }
 }
 
@@ -325,9 +337,10 @@ run "prod_enables_dataplane_v2_logging_and_clickhouse_cold_tier_fqdn" {
   command = plan
 
   variables {
-    environment              = "prod"
-    enable_high_availability = true
-    evidence_project_id      = "seg-evidence-project"
+    environment                   = "prod"
+    enable_high_availability      = true
+    evidence_project_id           = "seg-evidence-project"
+    live_test_operator_principals = []
   }
 
   assert {

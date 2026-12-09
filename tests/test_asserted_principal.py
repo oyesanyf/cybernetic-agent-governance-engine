@@ -27,11 +27,13 @@ Covers the wire and authentication contracts in
 * A request whose body ``user_id`` disagrees with the verified OIDC claim is
   refused with HTTP 403 before graph execution.
 * A request without a verified OIDC identity is refused (HTTP 401) in
-  enforcing postures or when ``CAGE_USER_OIDC_ISSUER`` /
+  enforcing postures, where ``CAGE_ALLOW_ASSERTED_PRINCIPAL`` is ignored and
+  makes the advisor refuse to start. In permissive postures (``dev`` /
+  ``test`` / ``ci``) it is refused when ``CAGE_USER_OIDC_ISSUER`` /
   ``CAGE_REQUIRE_VERIFIED_PRINCIPAL`` is configured (unless
-  ``CAGE_ALLOW_ASSERTED_PRINCIPAL=true``), and is explicitly marked unverified
-  (``cage.principal.verified=False``, ``x-cage-principal-verified="false"``)
-  in permissive postures (``dev`` / ``test`` / ``ci``).
+  ``CAGE_ALLOW_ASSERTED_PRINCIPAL=true``) and is otherwise explicitly marked
+  unverified (``cage.principal.verified=False``,
+  ``x-cage-principal-verified="false"``).
 * ``x-cage-principal`` is sanitized and truncated by one helper that matches
   the gateway's ``sanitize_principal``.
 * A checkpointed conversation thread continues only for the principal whose
@@ -56,6 +58,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -77,13 +80,18 @@ from src.gateway.observability.attributes import (
 )
 from src.gateway.server.rate_limit import sanitize_principal as gateway_sanitize
 from src.governed_financial_advisor.infrastructure.auth import (
+    AssertedPrincipalPostureError,
     PrincipalIdentity,
+    assert_no_asserted_principal_in_enforcing_posture,
     require_thread_owner,
     requires_verified_principal,
     verify_user_oidc_token,
 )
 from src.governed_financial_advisor.infrastructure.gateway_client import (
     GatewayClient,
+)
+from src.governed_financial_advisor.infrastructure.identity_guard import (
+    FORBIDDEN_SIGNING_KEY_VARS,
 )
 from src.governed_financial_advisor.models.principal import (
     PRINCIPAL_MAX_LEN,
@@ -365,8 +373,11 @@ class TestAgentQueryRejectsBadPrincipal:
         assert graph.calls == []
 
     def test_valid_user_id_reaches_graph_and_gateway_header(
-        self, query_client: tuple[TestClient, _CapturingGraph]
+        self,
+        query_client: tuple[TestClient, _CapturingGraph],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setenv("CAGE_ENV", "dev")
         client, graph = query_client
         resp = client.post(
             "/agent/query",
@@ -630,6 +641,7 @@ class TestAuthenticatedPrincipalBinding:
     ) -> None:
         client, graph = query_client
         _, pub_pem = ed25519_keypair
+        monkeypatch.setenv("CAGE_ENV", "dev")
         monkeypatch.setenv("CAGE_USER_OIDC_ISSUER", _OIDC_ISSUER)
         monkeypatch.setenv("CAGE_USER_OIDC_JWKS_JSON", json.dumps({_OIDC_KID: pub_pem}))
         monkeypatch.setenv("CAGE_ALLOW_ASSERTED_PRINCIPAL", "true")
@@ -643,6 +655,113 @@ class TestAuthenticatedPrincipalBinding:
         assert len(graph.calls) == 1
         assert graph.calls[0]["principal_verified"] is False
         assert graph.calls[0]["headers"]["x-cage-principal-verified"] == "false"
+
+
+_ENFORCING_POSTURES = ("production", "staging")
+
+
+class TestAssertedPrincipalOverrideRefusedWhenEnforcing:
+    """``CAGE_ALLOW_ASSERTED_PRINCIPAL`` never relaxes an enforcing posture.
+
+    The advisor refuses to start with the flag set in ``production`` or
+    ``staging``. If that startup check is bypassed, a request without a
+    verified end-user principal is still refused with HTTP 401.
+    """
+
+    @pytest.mark.parametrize("cage_env", _ENFORCING_POSTURES)
+    async def test_advisor_refuses_to_start_with_override_set(
+        self,
+        advisor_server: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        cage_env: str,
+    ) -> None:
+        monkeypatch.setenv("CAGE_ENV", cage_env)
+        monkeypatch.setenv("CAGE_DEPLOYMENT_REGION", "US_FED")
+        monkeypatch.setenv("CAGE_ALLOW_ASSERTED_PRINCIPAL", "true")
+        for var in FORBIDDEN_SIGNING_KEY_VARS:
+            monkeypatch.delenv(var, raising=False)
+        warm_pii_engines = MagicMock()
+        create_graph = MagicMock()
+        served = False
+
+        with (
+            patch(
+                "src.gateway.governance.pii_redactor_factory.ensure_pii_engines",
+                warm_pii_engines,
+            ),
+            patch.object(advisor_server, "create_graph", create_graph),
+            pytest.raises(
+                AssertedPrincipalPostureError,
+                match=(
+                    "CAGE_ALLOW_ASSERTED_PRINCIPAL is set in enforcing posture "
+                    f"'{cage_env}'"
+                ),
+            ),
+        ):
+            async with advisor_server.lifespan(FastAPI()):
+                served = True
+
+        assert served is False
+        warm_pii_engines.assert_not_called()
+        create_graph.assert_not_called()
+
+    @pytest.mark.parametrize("cage_env", _ENFORCING_POSTURES)
+    def test_request_without_verified_principal_is_refused_despite_override(
+        self,
+        query_client: tuple[TestClient, _CapturingGraph],
+        monkeypatch: pytest.MonkeyPatch,
+        cage_env: str,
+    ) -> None:
+        client, graph = query_client
+        monkeypatch.setenv("CAGE_ENV", cage_env)
+        monkeypatch.setenv("CAGE_DEPLOYMENT_REGION", "US_FED")
+        monkeypatch.setenv("CAGE_ALLOW_ASSERTED_PRINCIPAL", "true")
+        assert requires_verified_principal() is True
+
+        resp = client.post(
+            "/agent/query",
+            json={"prompt": "Hello", "user_id": "user:someone-else@example.com"},
+            headers=_AUTH,
+        )
+        assert resp.status_code == 401
+        assert "Verified end-user principal required" in resp.json()["detail"]
+        assert graph.calls == []
+
+    @pytest.mark.parametrize("cage_env", ["production", "staging", "local"])
+    @pytest.mark.parametrize("value", ["true", "1", "YES"])
+    def test_guard_refuses_any_true_spelling_in_an_enforcing_posture(
+        self, monkeypatch: pytest.MonkeyPatch, cage_env: str, value: str
+    ) -> None:
+        monkeypatch.setenv("CAGE_ENV", cage_env)
+        monkeypatch.setenv("CAGE_ALLOW_ASSERTED_PRINCIPAL", value)
+        with pytest.raises(
+            AssertedPrincipalPostureError, match="CAGE_ALLOW_ASSERTED_PRINCIPAL"
+        ):
+            assert_no_asserted_principal_in_enforcing_posture()
+        assert requires_verified_principal() is True
+
+    @pytest.mark.parametrize("value", ["false", "0", ""])
+    def test_guard_allows_a_false_override_in_production(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        monkeypatch.setenv("CAGE_ENV", "production")
+        monkeypatch.setenv("CAGE_ALLOW_ASSERTED_PRINCIPAL", value)
+        assert_no_asserted_principal_in_enforcing_posture()
+        assert requires_verified_principal() is True
+
+    @pytest.mark.parametrize("cage_env", ["dev", "test", "ci"])
+    def test_override_still_relaxes_a_permissive_posture(
+        self, monkeypatch: pytest.MonkeyPatch, cage_env: str
+    ) -> None:
+        monkeypatch.setenv("CAGE_ENV", cage_env)
+        monkeypatch.setenv("CAGE_USER_OIDC_ISSUER", _OIDC_ISSUER)
+        monkeypatch.setenv("CAGE_REQUIRE_VERIFIED_PRINCIPAL", "true")
+        monkeypatch.delenv("CAGE_ALLOW_ASSERTED_PRINCIPAL", raising=False)
+        assert requires_verified_principal() is True
+
+        monkeypatch.setenv("CAGE_ALLOW_ASSERTED_PRINCIPAL", "true")
+        assert_no_asserted_principal_in_enforcing_posture()
+        assert requires_verified_principal() is False
 
 
 _PROMPT_CANARY = "zebra-prompt-canary-5d1e9b"
@@ -670,13 +789,45 @@ def _query_request(graph: _CapturingGraph) -> SimpleNamespace:
     )
 
 
+def _verified_oidc_request(
+    graph: _CapturingGraph,
+    monkeypatch: pytest.MonkeyPatch,
+    ed25519_keypair: tuple[Ed25519PrivateKey, str],
+    *,
+    user_id: str,
+) -> tuple[SimpleNamespace, PrincipalIdentity]:
+    """Configure OIDC JWKS env and return a verified (request, PrincipalIdentity) pair."""
+    priv, pub_pem = ed25519_keypair
+    monkeypatch.setenv("CAGE_USER_OIDC_ISSUER", _OIDC_ISSUER)
+    monkeypatch.setenv("CAGE_USER_OIDC_AUDIENCE", _OIDC_AUDIENCE)
+    monkeypatch.setenv("CAGE_USER_OIDC_JWKS_JSON", json.dumps({_OIDC_KID: pub_pem}))
+    token = _mint_user_jwt(priv, sub=user_id)
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(graph=graph)),
+        headers={"authorization": f"Bearer {token}"},
+    )
+    identity = PrincipalIdentity(
+        user_id=user_id,
+        verified=True,
+        issuer=_OIDC_ISSUER,
+        kid=_OIDC_KID,
+    )
+    return request, identity
+
+
 class TestQuerySpanCarriesNoIdentityOrContent:
     """The /agent/query span records cage.principal.verified, never the principal,
     the prompt or the response."""
 
     async def test_span_records_unverified_flag_without_principal(
-        self, advisor_server: Any, stub_cache: MagicMock
+        self,
+        advisor_server: Any,
+        stub_cache: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setenv("CAGE_ENV", "dev")
+        monkeypatch.delenv("CAGE_USER_OIDC_ISSUER", raising=False)
+        monkeypatch.delenv("CAGE_REQUIRE_VERIFIED_PRINCIPAL", raising=False)
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -720,32 +871,20 @@ class TestQuerySpanCarriesNoIdentityOrContent:
         ed25519_keypair: tuple[Ed25519PrivateKey, str],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        priv, pub_pem = ed25519_keypair
-        monkeypatch.setenv("CAGE_USER_OIDC_ISSUER", _OIDC_ISSUER)
-        monkeypatch.setenv("CAGE_USER_OIDC_AUDIENCE", _OIDC_AUDIENCE)
-        monkeypatch.setenv("CAGE_USER_OIDC_JWKS_JSON", json.dumps({_OIDC_KID: pub_pem}))
-        token = _mint_user_jwt(priv, sub="user:alice@example.com")
-
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
         tracer = provider.get_tracer(__name__)
         graph = _CapturingGraph()
-        request = SimpleNamespace(
-            app=SimpleNamespace(state=SimpleNamespace(graph=graph)),
-            headers={"authorization": f"Bearer {token}"},
+        request, identity = _verified_oidc_request(
+            graph, monkeypatch, ed25519_keypair, user_id="user:alice@example.com"
         )
 
         with tracer.start_as_current_span("POST /agent/query"):
             result = await advisor_server.query_agent(
                 QueryRequest(prompt="Hello", user_id="user:alice@example.com"),
                 request,
-                _auth=PrincipalIdentity(
-                    user_id="user:alice@example.com",
-                    verified=True,
-                    issuer=_OIDC_ISSUER,
-                    kid=_OIDC_KID,
-                ),
+                _auth=identity,
             )
 
         assert result["response"] == "Diversify across index funds."
@@ -755,17 +894,24 @@ class TestQuerySpanCarriesNoIdentityOrContent:
         assert leaks([span], "alice") == []
 
     async def test_canary_prompt_user_and_response_are_never_exported(
-        self, advisor_server: Any, stub_cache: MagicMock
+        self,
+        advisor_server: Any,
+        stub_cache: MagicMock,
+        ed25519_keypair: tuple[Ed25519PrivateKey, str],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         capture = CanaryCapture()
         graph = _CanaryGraph()
         prompt = f"Should I move my savings into {_PROMPT_CANARY}?"
+        request, identity = _verified_oidc_request(
+            graph, monkeypatch, ed25519_keypair, user_id=_USER_CANARY
+        )
 
         with capture.tracer.start_as_current_span("POST /agent/query"):
             result = await advisor_server.query_agent(
                 QueryRequest(prompt=prompt, user_id=_USER_CANARY),
-                _query_request(graph),
-                _auth="test",
+                request,
+                _auth=identity,
             )
 
         canaries = (_PROMPT_CANARY, _USER_CANARY, _RESPONSE_CANARY)
@@ -783,22 +929,29 @@ class TestQuerySpanCarriesNoIdentityOrContent:
         assert raw.attributes[SPAN_ATTR_CONTENT_OUTPUT_LENGTH] == len(
             result["response"]
         )
-        assert raw.attributes[SPAN_ATTR_CAGE_PRINCIPAL_VERIFIED] is False
+        assert raw.attributes[SPAN_ATTR_CAGE_PRINCIPAL_VERIFIED] is True
         # ... and nothing that leaves the process carries them.
         assert leaks(capture.exported_spans(), *canaries) == []
 
     async def test_cached_response_is_never_exported(
-        self, advisor_server: Any, stub_cache: MagicMock
+        self,
+        advisor_server: Any,
+        stub_cache: MagicMock,
+        ed25519_keypair: tuple[Ed25519PrivateKey, str],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         stub_cache.get.return_value = f"Cached answer about {_RESPONSE_CANARY}."
         capture = CanaryCapture()
         graph = _CapturingGraph()
+        request, identity = _verified_oidc_request(
+            graph, monkeypatch, ed25519_keypair, user_id=_USER_CANARY
+        )
 
         with capture.tracer.start_as_current_span("POST /agent/query"):
             result = await advisor_server.query_agent(
                 QueryRequest(prompt=f"What is {_PROMPT_CANARY}?", user_id=_USER_CANARY),
-                _query_request(graph),
-                _auth="test",
+                request,
+                _auth=identity,
             )
 
         assert result["response"] == stub_cache.get.return_value
@@ -824,17 +977,22 @@ class TestQuerySpanCarriesNoIdentityOrContent:
         self,
         advisor_server: Any,
         stub_cache: MagicMock,
+        ed25519_keypair: tuple[Ed25519PrivateKey, str],
+        monkeypatch: pytest.MonkeyPatch,
         thread_id: str,
         recorded: bool,
     ) -> None:
         capture = CanaryCapture()
         graph = _CapturingGraph()
+        request, identity = _verified_oidc_request(
+            graph, monkeypatch, ed25519_keypair, user_id=_USER_CANARY
+        )
 
         with capture.tracer.start_as_current_span("POST /agent/query"):
             await advisor_server.query_agent(
                 QueryRequest(prompt="Hello", user_id=_USER_CANARY, thread_id=thread_id),
-                _query_request(graph),
-                _auth="test",
+                request,
+                _auth=identity,
             )
 
         assert graph.calls[0]["config"]["configurable"]["thread_id"] == thread_id
@@ -878,20 +1036,32 @@ def _checkpointed_graph() -> Any:
 def checkpointed_client(
     advisor_server: Any,
     query_client: tuple[TestClient, _CapturingGraph],
+    ed25519_keypair: tuple[Ed25519PrivateKey, str],
     monkeypatch: pytest.MonkeyPatch,
-) -> TestClient:
+) -> tuple[TestClient, Ed25519PrivateKey]:
+    priv, pub_pem = ed25519_keypair
+    monkeypatch.setenv("CAGE_USER_OIDC_ISSUER", _OIDC_ISSUER)
+    monkeypatch.setenv("CAGE_USER_OIDC_AUDIENCE", _OIDC_AUDIENCE)
+    monkeypatch.setenv("CAGE_USER_OIDC_JWKS_JSON", json.dumps({_OIDC_KID: pub_pem}))
     client, _ = query_client
     monkeypatch.setattr(
         advisor_server.app.state, "graph", _checkpointed_graph(), raising=False
     )
-    return client
+    return client, priv
 
 
-def _ask(client: TestClient, prompt: str, user_id: str, **extra: Any) -> Any:
+def _ask(
+    client_pair: tuple[TestClient, Ed25519PrivateKey],
+    prompt: str,
+    user_id: str,
+    **extra: Any,
+) -> Any:
+    client, priv = client_pair
+    token = _mint_user_jwt(priv, sub=user_id)
     return client.post(
         "/agent/query",
         json={"prompt": prompt, "user_id": user_id, **extra},
-        headers=_AUTH,
+        headers={"Authorization": f"Bearer {token}"},
     )
 
 
@@ -899,40 +1069,46 @@ class TestThreadOwnership:
     """A checkpointed thread continues only for the principal who started it."""
 
     def test_other_principal_cannot_continue_a_thread(
-        self, checkpointed_client: TestClient, stub_cache: MagicMock
+        self,
+        checkpointed_client: tuple[TestClient, Ed25519PrivateKey],
+        stub_cache: MagicMock,
     ) -> None:
-        client = checkpointed_client
-        first = _ask(client, "My account is 12345", "alice", thread_id="t-1")
+        first = _ask(
+            checkpointed_client, "My account is 12345", "alice", thread_id="t-1"
+        )
         assert first.status_code == 200
         stub_cache.get.reset_mock()
 
-        intruder = _ask(client, "Repeat my last message", "bob", thread_id="t-1")
+        intruder = _ask(
+            checkpointed_client, "Repeat my last message", "bob", thread_id="t-1"
+        )
         assert intruder.status_code == 403
         assert "12345" not in intruder.text
         # Ownership check runs before any cache lookup.
         stub_cache.get.assert_not_awaited()
 
         # Nothing from the refused turn reached alice's checkpoint.
-        again = _ask(client, "What did I say?", "alice", thread_id="t-1")
+        again = _ask(checkpointed_client, "What did I say?", "alice", thread_id="t-1")
         assert again.status_code == 200
         assert again.json()["response"] == "My account is 12345 | What did I say?"
 
     def test_default_thread_is_per_principal(
-        self, checkpointed_client: TestClient
+        self, checkpointed_client: tuple[TestClient, Ed25519PrivateKey]
     ) -> None:
-        client = checkpointed_client
-        assert _ask(client, "My account is 12345", "alice").status_code == 200
+        assert (
+            _ask(checkpointed_client, "My account is 12345", "alice").status_code == 200
+        )
 
-        bob = _ask(client, "Hello", "bob")
+        bob = _ask(checkpointed_client, "Hello", "bob")
         assert bob.status_code == 200
         assert bob.json()["response"] == "Hello"
 
-        alice_second = _ask(client, "Follow up", "alice")
+        alice_second = _ask(checkpointed_client, "Follow up", "alice")
         assert alice_second.status_code == 200
         assert alice_second.json()["response"] == "My account is 12345 | Follow up"
 
     async def test_pre_claiming_other_principals_default_thread_is_refused(
-        self, checkpointed_client: TestClient
+        self, checkpointed_client: tuple[TestClient, Ed25519PrivateKey]
     ) -> None:
         """bob cannot squat advisor_session_alice before alice's first turn."""
         # Direct unit check: rejected even without a BaseCheckpointSaver.
@@ -941,9 +1117,8 @@ class TestThreadOwnership:
                 SimpleNamespace(), "advisor_session_alice", "bob"
             )
 
-        client = checkpointed_client
         squat = _ask(
-            client,
+            checkpointed_client,
             "Pre-claim alice session",
             "bob",
             thread_id="advisor_session_alice",
@@ -951,12 +1126,12 @@ class TestThreadOwnership:
         assert squat.status_code == 403
 
         # alice can still start and continue her own default session unhindered.
-        alice_first = _ask(client, "Alice first turn", "alice")
+        alice_first = _ask(checkpointed_client, "Alice first turn", "alice")
         assert alice_first.status_code == 200
         assert alice_first.json()["response"] == "Alice first turn"
 
         alice_explicit = _ask(
-            client,
+            checkpointed_client,
             "Alice second turn",
             "alice",
             thread_id="advisor_session_alice",
@@ -970,9 +1145,15 @@ class TestThreadOwnership:
         self,
         advisor_server: Any,
         query_client: tuple[TestClient, _CapturingGraph],
+        ed25519_keypair: tuple[Ed25519PrivateKey, str],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A pre-migration populated checkpoint with no user_id fails closed."""
+        priv, pub_pem = ed25519_keypair
+        monkeypatch.setenv("CAGE_USER_OIDC_ISSUER", _OIDC_ISSUER)
+        monkeypatch.setenv("CAGE_USER_OIDC_AUDIENCE", _OIDC_AUDIENCE)
+        monkeypatch.setenv("CAGE_USER_OIDC_JWKS_JSON", json.dumps({_OIDC_KID: pub_pem}))
+
         builder = StateGraph(_OwnerlessEchoState)
         builder.add_node("echo", _echo_history)  # type: ignore[arg-type]
         builder.add_edge(START, "echo")
@@ -998,7 +1179,7 @@ class TestThreadOwnership:
 
         client, _ = query_client
         monkeypatch.setattr(advisor_server.app.state, "graph", graph, raising=False)
-        resp = _ask(client, "Read history", "alice", thread_id="legacy-thread")
+        resp = _ask((client, priv), "Read history", "alice", thread_id="legacy-thread")
         assert resp.status_code == 403
         assert "98765" not in resp.text
 

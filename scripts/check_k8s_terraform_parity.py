@@ -65,7 +65,7 @@ MIN_WORKLOAD_TEMPLATES = 10
 MIN_NETWORK_POLICY_SELECTORS = 15
 MIN_SERVICE_SELECTORS = 10
 MIN_HELM_SELECTORS = 3
-MIN_LULA_SELECTING_MANIFESTS = 8
+MIN_LULA_SELECTING_MANIFESTS = 7
 MIN_LULA_NAME_SELECTORS = 20
 
 WORKLOAD_RESOURCE_TYPES: frozenset[str] = frozenset(
@@ -152,19 +152,23 @@ TF_RESOURCE_LULA_RESOURCES: dict[str, str] = {
 #: The ``kind`` of a manifest embedded in ``locals``, a ``kubernetes_manifest``
 #: or a Helm template, keyed to the same Lula resource names.
 MANIFEST_KIND_LULA_RESOURCES: dict[str, str] = {
+    "AuthorizationPolicy": "authorizationpolicies",
     "ConfigMap": "configmaps",
     "CronJob": "cronjobs",
     "DaemonSet": "daemonsets",
     "Deployment": "deployments",
     "FQDNNetworkPolicy": "fqdnnetworkpolicies",
     "Job": "jobs",
+    "MeshTLSAuthentication": "meshtlsauthentications",
     "NetworkPolicy": "networkpolicies",
     "PodMonitoring": "podmonitorings",
     "Secret": "secrets",
+    "Server": "servers",
     "Service": "services",
     "ServiceAccount": "serviceaccounts",
     "ServiceMonitor": "servicemonitors",
     "StatefulSet": "statefulsets",
+    "ValidatingAdmissionPolicy": "validatingadmissionpolicies",
 }
 
 

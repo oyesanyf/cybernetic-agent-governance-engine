@@ -72,9 +72,11 @@ Usage::
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
 from enum import Enum
@@ -94,20 +96,192 @@ logger = logging.getLogger("Gateway.Governance.Constants")
 
 
 # ---------------------------------------------------------------------------
-# Plugin overlay registry (PR B, T-B4)
+# Plugin overlay registry & fail-closed composition contract (PR B, T-B4; POAM-2026-123)
 # ---------------------------------------------------------------------------
 
 _OVERLAY_DIRS: list[Path] = []
+_EXTENSIBLE_CONTROL_FIELDS: frozenset[str] = frozenset(
+    {"co_frameworks", "domain_extensions"}
+)
+_ALLOWED_OVERLAY_META_KEYS: frozenset[str] = frozenset(
+    {"_comment", "_declared_extensions"}
+)
+
+
+class ControlOverlayCollisionError(RuntimeError):
+    """Raised when a plugin compliance overlay collides with an existing mapping.
+
+    Plugin overlays are strictly additive unless an overlay explicitly lists a
+    control ID in ``"_declared_extensions"`` and modifies only additive
+    extensible fields (``co_frameworks``, ``domain_extensions``).
+    """
+
+
+def _merge_declared_extension(
+    existing: dict[str, Any],
+    ext_spec: dict[str, Any],
+    control_id: str,
+    overlay_path: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Merge an explicitly declared additive extension onto an existing control."""
+    disallowed = sorted(set(ext_spec) - _EXTENSIBLE_CONTROL_FIELDS)
+    if disallowed:
+        raise ControlOverlayCollisionError(
+            f"Declared control extension for {control_id!r} in {overlay_path} "
+            f"attempts to modify protected field(s) {disallowed}; only "
+            f"{sorted(_EXTENSIBLE_CONTROL_FIELDS)} may be extended."
+        )
+    merged = copy.deepcopy(existing)
+    added_co_frameworks: list[str] = []
+    added_domain_extensions: dict[str, Any] = {}
+
+    if "co_frameworks" in ext_spec:
+        ext_co = ext_spec["co_frameworks"]
+        if not isinstance(ext_co, list) or not all(
+            isinstance(item, str) for item in ext_co
+        ):
+            raise ControlOverlayCollisionError(
+                f"Declared extension for {control_id!r} in {overlay_path}: "
+                f"'co_frameworks' must be a list of strings."
+            )
+        base_co = merged.get("co_frameworks", [])
+        if not isinstance(base_co, list):
+            raise ControlOverlayCollisionError(
+                f"Declared extension for {control_id!r} in {overlay_path}: "
+                f"existing 'co_frameworks' is not a list."
+            )
+        combined = list(base_co)
+        for item in ext_co:
+            if item not in combined:
+                combined.append(item)
+                added_co_frameworks.append(item)
+        merged["co_frameworks"] = combined
+
+    if "domain_extensions" in ext_spec:
+        ext_dom = ext_spec["domain_extensions"]
+        if not isinstance(ext_dom, dict) or not ext_dom:
+            raise ControlOverlayCollisionError(
+                f"Declared extension for {control_id!r} in {overlay_path}: "
+                f"'domain_extensions' must be a non-empty mapping."
+            )
+        base_dom = merged.get("domain_extensions")
+        if base_dom is None:
+            base_dom = {}
+        elif not isinstance(base_dom, dict):
+            raise ControlOverlayCollisionError(
+                f"Declared extension for {control_id!r} in {overlay_path}: "
+                f"existing 'domain_extensions' is not a dict."
+            )
+        overlap = sorted(set(base_dom) & set(ext_dom))
+        if overlap:
+            raise ControlOverlayCollisionError(
+                f"Declared extension for {control_id!r} in {overlay_path} "
+                f"collides on 'domain_extensions' key(s) {overlap}."
+            )
+        merged_dom = dict(base_dom)
+        merged_dom.update(ext_dom)
+        merged["domain_extensions"] = merged_dom
+        added_domain_extensions = dict(ext_dom)
+
+    record = {
+        "control_id": control_id,
+        "overlay": str(overlay_path),
+        "co_frameworks_added": added_co_frameworks,
+        "domain_extensions_added": sorted(added_domain_extensions),
+    }
+    return merged, record
+
+
+def _apply_overlay_file(
+    raw: dict[str, Any],
+    overlay_path: Path,
+) -> list[dict[str, Any]]:
+    """Apply a regional plugin overlay onto ``raw`` fail-closed."""
+    try:
+        with open(overlay_path) as fh:
+            overlay_raw = json.load(fh)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"ControlRegistry: overlay JSON at {overlay_path} is malformed: {exc}"
+        ) from exc
+
+    if not isinstance(overlay_raw, dict):
+        raise ControlOverlayCollisionError(
+            f"ControlRegistry: overlay at {overlay_path} must be a JSON object."
+        )
+
+    declared_raw = overlay_raw.get("_declared_extensions", [])
+    if not isinstance(declared_raw, list) or not all(
+        isinstance(item, str) and item for item in declared_raw
+    ):
+        raise ControlOverlayCollisionError(
+            f"ControlRegistry: '_declared_extensions' in {overlay_path} "
+            f"must be a list of non-empty strings."
+        )
+    declared_set = set(declared_raw)
+
+    for key in overlay_raw:
+        if key.startswith("_") and key not in _ALLOWED_OVERLAY_META_KEYS:
+            raise ControlOverlayCollisionError(
+                f"Control mapping collision: overlay {overlay_path} cannot set "
+                f"protected metadata key {key!r}."
+            )
+
+    missing_declared = sorted(
+        ext_id
+        for ext_id in declared_set
+        if ext_id not in overlay_raw or ext_id not in raw
+    )
+    if missing_declared:
+        raise ControlOverlayCollisionError(
+            f"ControlRegistry: '_declared_extensions' in {overlay_path} "
+            f"references unknown or non-existing control(s): {missing_declared}."
+        )
+
+    records: list[dict[str, Any]] = []
+    for key, value in overlay_raw.items():
+        if key.startswith("_"):
+            continue
+        if not isinstance(value, dict):
+            raise ControlOverlayCollisionError(
+                f"ControlRegistry: control entry {key!r} in {overlay_path} "
+                f"must be a JSON object."
+            )
+        if key not in raw:
+            raw[key] = value
+            continue
+        if key not in declared_set:
+            raise ControlOverlayCollisionError(
+                f"Control mapping collision: {key!r} from {overlay_path} "
+                f"attempts to redefine existing mapping without a declared extension."
+            )
+        existing = raw[key]
+        if not isinstance(existing, dict):
+            raise ControlOverlayCollisionError(
+                f"Control mapping collision: {key!r} from {overlay_path} "
+                f"cannot extend non-dict baseline entry."
+            )
+        merged, record = _merge_declared_extension(existing, value, key, overlay_path)
+        raw[key] = merged
+        records.append(record)
+        logger.info(
+            "Applied declared control extension for %s from %s (co_frameworks=%s, domain_extensions=%s)",
+            key,
+            overlay_path,
+            record["co_frameworks_added"],
+            record["domain_extensions_added"],
+        )
+    return records
 
 
 def register_overlay_dir(path: Path) -> None:
     """Register a plugin's compliance-overlay directory.
 
     Called by the server lifespan for each ``PluginContribution.compliance_overlay_dirs``
-    entry. Directories are applied in
-    registration order, which is deterministic because plugin discovery
-    iterates entry points in a stable order. A later plugin overriding an
-    earlier plugin's control mapping is logged at WARNING.
+    entry. Directories are applied in registration order, which is deterministic
+    because plugin discovery iterates entry points in a stable order. Collisions
+    without an explicit additive ``_declared_extensions`` entry fail closed
+    with :class:`ControlOverlayCollisionError`.
 
     Args:
         path: Path to the plugin's compliance overlay directory
@@ -192,7 +366,7 @@ class GovernanceControl(Enum):
     ISO 42001 Annex A.4. Enforcement tier 2. Primary enforcer: TokenQuotaProxy."""
 
     AGENTIC_SCOPE_STATEMENT = "agentic_scope_statement"
-    """Reference to the agentic scope statement document (SR 26-2 §3.1, AI 600-1 §2.5).
+    """Reference to the agentic scope statement document (SR 26-2 §3.1, AI 600-1 §2.7).
     Declares authorized action space, HITL boundaries, and inter-agent trust model.
     POAM: AI600-001 (secondary). Region: US_FED."""
 
@@ -249,6 +423,7 @@ class ControlRegistry:
     # Empty until a profile loads: no region is in force before then.
     _active_region: str = ""
     _active_hash: str = ""
+    _declared_extensions: tuple[dict[str, Any], ...] = ()
 
     # Paths
     _REPO_ROOT: Path = Path(__file__).resolve().parents[3]
@@ -264,6 +439,7 @@ class ControlRegistry:
                     instance._load_registry()
                     cls._active_region = instance._region
                     cls._active_hash = instance._hash
+                    cls._declared_extensions = instance._declared_extensions
                     cls._instance = instance
         return cls._instance
 
@@ -285,6 +461,17 @@ class ControlRegistry:
         """Read-only access to the pinned baseline profile hash."""
         with self.__class__._lock:
             return getattr(self, "_hash", self.__class__._active_hash)
+
+    @property
+    def declared_extensions(self) -> tuple[dict[str, Any], ...]:
+        """Read-only record of declared additive control extensions applied."""
+        with self.__class__._lock:
+            exts = getattr(
+                self,
+                "_declared_extensions",
+                self.__class__._declared_extensions,
+            )
+            return tuple(copy.deepcopy(exts))
 
     @classmethod
     def _coerce_floats(cls, data: Any) -> Any:
@@ -314,6 +501,9 @@ class ControlRegistry:
         Raises:
             DeploymentRegionError: If the region is not a supported region, or
                 is unset in an enforcing posture. There is no default profile.
+            ControlOverlayCollisionError: If a plugin overlay attempts an
+                undeclared control redefinition, protected-field write, or
+                kernel metadata override.
         """
         if region is None:
             region = resolve_deployment_region()
@@ -335,22 +525,12 @@ class ControlRegistry:
             with open(config_path) as fh:
                 raw = json.load(fh)
 
-            # Apply plugin-supplied overlays in registration order (PR B, T-B4)
+            # Apply plugin-supplied overlays fail-closed in registration order (PR B, T-B4; POAM-2026-123)
+            declared_extensions: list[dict[str, Any]] = []
             for overlay_dir in _OVERLAY_DIRS:
                 overlay_path = overlay_dir / f"{region}_OVERLAY.json"
                 if overlay_path.exists():
-                    with open(overlay_path) as fh:
-                        overlay_raw = json.load(fh)
-                    # Warn on control collision (later plugin overriding earlier)
-                    for key in overlay_raw:
-                        if key in raw and not key.startswith("_"):
-                            logger.warning(
-                                "Control mapping collision: %s from %s overrides "
-                                "earlier mapping",
-                                key,
-                                overlay_path,
-                            )
-                    raw.update(overlay_raw)
+                    declared_extensions.extend(_apply_overlay_file(raw, overlay_path))
 
             # Strip meta-keys that start with "_"
             self._mappings = {
@@ -359,6 +539,7 @@ class ControlRegistry:
                 if not k.startswith("_") and isinstance(v, dict)
             }
             self._region = region
+            self._declared_extensions = tuple(declared_extensions)
 
             # Canonical stringification: sorted keys, compact separators
             # v3.1.0: Migrated to RFC 8785 JCS canonicalization
@@ -476,6 +657,7 @@ class ControlRegistry:
             cls._mappings = dict(new_instance._mappings)
             cls._active_region = loaded_region
             cls._active_hash = new_instance._hash
+            cls._declared_extensions = new_instance._declared_extensions
             cls._instance = new_instance
 
         logger.info("ControlRegistry reconfigured to region: %s", loaded_region)
@@ -496,6 +678,8 @@ class ControlRegistry:
             cls._instance = None
             cls._mappings = {}
             cls._active_region = ""
+            cls._active_hash = ""
+            cls._declared_extensions = ()
 
 
 # ---------------------------------------------------------------------------
@@ -504,90 +688,176 @@ class ControlRegistry:
 # These constants are defined here (in constants.py, which is excluded from
 # the architecture guardrail scan) so that executable source files in
 # src/gateway/governance/ can import stable identifiers rather than embedding
-# volatile regulatory citation strings directly.
-#
-# Pattern: import the dict from constants and call .get(region, DEFAULT_*).
+# Note: volatile regulatory citation strings MUST NOT be imported or embedded
+# directly in downstream modules — use ControlRegistry, pii_audit_log(),
+# get_injection_citation(), or _resolve_pii_retention(), all of which fail closed
+# when any supported region's baseline or _hitl entry is missing (POAM-2026-306).
 # ---------------------------------------------------------------------------
 
-# HITL SLA citations — jurisdiction-specific escalation authority
-# PR B T-B5: These are now loaded from regional baseline JSONs (_hitl section)
-# instead of being imported from domain plugin constants.
+_HITL_REQUIRED_STR_KEYS: tuple[str, ...] = (
+    "citation",
+    "pii_retention_authority",
+    "injection_citation",
+)
+
+# HITL SLA citations — jurisdiction-specific legal bases for human oversight
+# (POAM-2026-129). Loaded at import time from config/compliance/*_BASELINE.json.
+# Note: active src/ code no longer calls HITL_CITATIONS or HITL_SLA_HOURS after
+# e050dde3 (#673); DeferQueue enforces a uniform 4.0h internal _DEFAULT_TTL.
 HITL_CITATIONS: dict[str, str] = {}
+# Deprecated dormant fallback retained for doc/harness backwards compatibility only.
 HITL_CITATION_DEFAULT: str = "ISO 42001 A.8.4 (AI system operation controls)"
 
-# FINDING-09 — HITL SLA hours, keyed identically to HITL_CITATIONS above.
+# FINDING-09 — HITL internal operational SLA hours (4.0h unified across regions
+# matching DeferQueue._DEFAULT_TTL under POAM-2026-129; no jurisdiction mandates
+# a numeric AI-HITL hour deadline).
 HITL_SLA_HOURS: dict[str, float] = {}
-HITL_SLA_HOURS_DEFAULT: float = 4.0  # ISO 42001 §A.8.4 fallback
+HITL_SLA_HOURS_DEFAULT: float = 4.0  # Deprecated dormant fallback; unused in runtime.
 
 # PII audit retention authority — jurisdiction-specific data retention law
 PII_RETENTION_AUTHORITY: dict[str, str] = {}
+# Deprecated fallback retained for baseline relocation harness script compatibility only;
+# runtime consumers (_resolve_pii_retention, pii_audit_log) fail closed instead.
 PII_RETENTION_AUTHORITY_DEFAULT: str = "ISO 42001 A.9.2"
 
 # Prompt injection detection citation — jurisdiction-specific robustness authority
 INJECTION_CITATION: dict[str, str] = {}
+# Offline scan log fallback used solely when CAGE_DEPLOYMENT_REGION is unset and
+# raises DeploymentRegionError in _citation_for_log(); never used for a supported region.
 INJECTION_CITATION_DEFAULT: str = (
     "ISO 42001 A.9.2 (data transfer to suppliers — input validation)"
 )
 
 
-def _load_hitl_constants_from_baselines() -> None:
-    """Load HITL regulatory constants from regional baseline JSONs.
+def _load_hitl_constants_from_baselines(compliance_dir: Path | None = None) -> None:
+    """Load HITL regulatory constants from regional baseline JSONs fail-closed.
 
     Called at module import time to populate HITL_CITATIONS, HITL_SLA_HOURS,
     PII_RETENTION_AUTHORITY, and INJECTION_CITATION from the _hitl section
     of each regional baseline JSON file.
 
-    These are regulatory constants (not domain-specific), so they belong in
-    the regional baselines rather than in a domain plugin (PR B, T-B5).
+    Raises RuntimeError (and logs at ERROR level) if any baseline file for a
+    region in SUPPORTED_REGIONS is missing, malformed, missing '_hitl', or
+    missing/invalid for any required key.
     """
-    global HITL_CITATIONS, HITL_SLA_HOURS, PII_RETENTION_AUTHORITY, INJECTION_CITATION
+    if compliance_dir is None:
+        # Path(__file__) = src/gateway/governance/constants.py
+        repo_root = Path(__file__).parent.parent.parent.parent
+        target_dir = repo_root / "config" / "compliance"
+    else:
+        target_dir = Path(compliance_dir)
 
-    # Path(__file__) = src/gateway/governance/constants.py
-    # .parent = src/gateway/governance/
-    # .parent = src/gateway/
-    # .parent = src/
-    # .parent = repo_root
-    repo_root = Path(__file__).parent.parent.parent.parent
-    compliance_dir = repo_root / "config" / "compliance"
+    logger.debug("Loading HITL constants from %s", target_dir)
 
-    logger.debug(f"Loading HITL constants from {compliance_dir}")
+    loaded_citations: dict[str, str] = {}
+    loaded_sla_hours: dict[str, float] = {}
+    loaded_pii_retention: dict[str, str] = {}
+    loaded_injection: dict[str, str] = {}
 
-    for region in SUPPORTED_REGIONS:
-        baseline_path = compliance_dir / f"{region}_BASELINE.json"
+    for region in sorted(SUPPORTED_REGIONS):
+        baseline_path = target_dir / f"{region}_BASELINE.json"
         if not baseline_path.exists():
-            logger.debug(f"Baseline not found: {baseline_path}")
-            continue
-
-        try:
-            with open(baseline_path) as fh:
-                baseline = json.load(fh)
-
-            hitl = baseline.get("_hitl", {})
-            if hitl:
-                logger.debug(f"Found _hitl section for {region}: {hitl}")
-                if "citation" in hitl:
-                    HITL_CITATIONS[region] = hitl["citation"]
-                if "sla_hours" in hitl:
-                    HITL_SLA_HOURS[region] = float(hitl["sla_hours"])
-                if "pii_retention_authority" in hitl:
-                    PII_RETENTION_AUTHORITY[region] = hitl["pii_retention_authority"]
-                if "injection_citation" in hitl:
-                    INJECTION_CITATION[region] = hitl["injection_citation"]
-            else:
-                logger.debug(f"No _hitl section found for {region}")
-        except Exception as e:
-            logger.warning(
-                "Failed to load HITL constants from %s: %s",
+            logger.error(
+                "HITL constants loader: missing baseline file for region %r at %s",
+                region,
                 baseline_path,
-                e,
+            )
+            raise RuntimeError(
+                f"HITL constants loader: baseline file not found for region {region!r} at {baseline_path}"
             )
 
-    logger.debug(f"Loaded INJECTION_CITATION: {INJECTION_CITATION}")
-    logger.debug(f"Loaded HITL_CITATIONS: {HITL_CITATIONS}")
+        try:
+            with open(baseline_path, encoding="utf-8") as fh:
+                baseline = json.load(fh)
+        except (OSError, ValueError) as exc:
+            logger.error(
+                "HITL constants loader: failed to parse baseline JSON for region %r at %s: %s",
+                region,
+                baseline_path,
+                exc,
+            )
+            raise RuntimeError(
+                f"HITL constants loader: malformed baseline file for region {region!r} at {baseline_path}: {exc}"
+            ) from exc
+
+        if not isinstance(baseline, dict):
+            logger.error(
+                "HITL constants loader: expected JSON object for region %r in %s (got %s)",
+                region,
+                baseline_path,
+                type(baseline).__name__,
+            )
+            raise RuntimeError(
+                f"HITL constants loader: expected JSON object in {baseline_path} for region {region!r}"
+            )
+
+        hitl = baseline.get("_hitl")
+        if not isinstance(hitl, dict) or not hitl:
+            logger.error(
+                "HITL constants loader: missing or invalid '_hitl' section for region %r in %s",
+                region,
+                baseline_path,
+            )
+            raise RuntimeError(
+                f"HITL constants loader: missing or invalid '_hitl' section for region {region!r} in {baseline_path}"
+            )
+
+        for key in _HITL_REQUIRED_STR_KEYS:
+            value = hitl.get(key)
+            if not isinstance(value, str) or not value.strip():
+                logger.error(
+                    "HITL constants loader: missing or empty '_hitl.%s' for region %r in %s",
+                    key,
+                    region,
+                    baseline_path,
+                )
+                raise RuntimeError(
+                    f"HITL constants loader: missing or empty '_hitl.{key}' for region {region!r} in {baseline_path}"
+                )
+
+        raw_sla = hitl.get("sla_hours")
+        if (
+            raw_sla is None
+            or isinstance(raw_sla, bool)
+            or not isinstance(raw_sla, (int, float))
+        ):
+            logger.error(
+                "HITL constants loader: missing or invalid numeric '_hitl.sla_hours' for region %r in %s",
+                region,
+                baseline_path,
+            )
+            raise RuntimeError(
+                f"HITL constants loader: missing or invalid '_hitl.sla_hours' for region {region!r} in {baseline_path}"
+            )
+        sla_hours = float(raw_sla)
+        if not math.isfinite(sla_hours) or sla_hours <= 0:
+            logger.error(
+                "HITL constants loader: non-positive or non-finite '_hitl.sla_hours' (%r) for region %r in %s",
+                raw_sla,
+                region,
+                baseline_path,
+            )
+            raise RuntimeError(
+                f"HITL constants loader: '_hitl.sla_hours' must be finite and > 0 for region {region!r} in {baseline_path}"
+            )
+
+        loaded_citations[region] = hitl["citation"]
+        loaded_sla_hours[region] = sla_hours
+        loaded_pii_retention[region] = hitl["pii_retention_authority"]
+        loaded_injection[region] = hitl["injection_citation"]
+
+    HITL_CITATIONS.clear()
+    HITL_CITATIONS.update(loaded_citations)
+    HITL_SLA_HOURS.clear()
+    HITL_SLA_HOURS.update(loaded_sla_hours)
+    PII_RETENTION_AUTHORITY.clear()
+    PII_RETENTION_AUTHORITY.update(loaded_pii_retention)
+    INJECTION_CITATION.clear()
+    INJECTION_CITATION.update(loaded_injection)
+
+    logger.debug("Loaded INJECTION_CITATION: %s", INJECTION_CITATION)
+    logger.debug("Loaded HITL_CITATIONS: %s", HITL_CITATIONS)
 
 
 # Load HITL constants at module import time
 _load_hitl_constants_from_baselines()
-
-# PII audit retention authority field default for Pydantic schema
-PII_AUDIT_RETENTION_AUTHORITY_FIELD_DEFAULT: str = "ISO 42001 A.9.2"

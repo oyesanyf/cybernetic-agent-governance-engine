@@ -33,6 +33,12 @@
 # The key values below are test fixtures, not credentials.
 
 mock_provider "google" {
+  mock_data "google_monitoring_notification_channel" {
+    defaults = {
+      enabled = true
+      name    = "projects/cage-test-project/notificationChannels/12345"
+    }
+  }
   mock_resource "google_container_cluster" {
     override_during = plan
     defaults = {
@@ -96,13 +102,20 @@ variables {
 
   # The committed profiles' top-level string and boolean settings, read from the
   # files themselves. Indented lines belong to nested blocks and are skipped.
-  dev       = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("dev.tfvars")) : m[0] => trim(m[1], "\"") }
-  us_dev    = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("us-dev.tfvars")) : m[0] => trim(m[1], "\"") }
-  eu_dev    = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("eu-dev.tfvars")) : m[0] => trim(m[1], "\"") }
-  apac_dev  = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("apac-dev.tfvars")) : m[0] => trim(m[1], "\"") }
-  prod      = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("prod.tfvars")) : m[0] => trim(m[1], "\"") }
-  eu_prod   = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("eu-prod.tfvars")) : m[0] => trim(m[1], "\"") }
-  apac_prod = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("apac-prod.tfvars")) : m[0] => trim(m[1], "\"") }
+  dev                               = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("dev.tfvars")) : m[0] => trim(m[1], "\"") }
+  us_dev                            = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("us-dev.tfvars")) : m[0] => trim(m[1], "\"") }
+  eu_dev                            = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("eu-dev.tfvars")) : m[0] => trim(m[1], "\"") }
+  apac_dev                          = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("apac-dev.tfvars")) : m[0] => trim(m[1], "\"") }
+  prod                              = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("prod.tfvars")) : m[0] => trim(m[1], "\"") }
+  eu_prod                           = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("eu-prod.tfvars")) : m[0] => trim(m[1], "\"") }
+  apac_prod                         = { for m in regexall("(?m)^([a-z_][a-z0-9_]*)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|true|false)", file("apac-prod.tfvars")) : m[0] => trim(m[1], "\"") }
+  trusted_operator_identities       = ["risk-officer-1@hitl-test.internal", "risk-officer-2@hitl-test.internal"]
+  operator_oidc_issuer              = "https://idp.hitl-test.internal"
+  operator_oidc_audience            = "cage-compliance-bridge"
+  operator_jwks_uri                 = "https://idp.hitl-test.internal/.well-known/jwks.json"
+  operator_webauthn_rp_id           = "console.hitl-test.internal"
+  operator_webauthn_allowed_origins = ["https://console.hitl-test.internal"]
+  live_test_operator_principals     = ["user:qa-operator@hitl-test.internal"]
 }
 
 # ─── Staging: AOF, every write saved, as in prod ─────────────────────────────
@@ -165,11 +178,12 @@ run "prod_profile_persists_governance_state_on_every_write" {
   command = plan
 
   variables {
-    environment            = var.prod["environment"]
-    region                 = var.prod["region"]
-    zone                   = var.prod["zone"]
-    cage_deployment_region = var.prod["cage_deployment_region"]
-    enforce_in_dev         = lookup(var.prod, "enforce_in_dev", "false") == "true"
+    environment                   = var.prod["environment"]
+    region                        = var.prod["region"]
+    zone                          = var.prod["zone"]
+    cage_deployment_region        = var.prod["cage_deployment_region"]
+    enforce_in_dev                = lookup(var.prod, "enforce_in_dev", "false") == "true"
+    live_test_operator_principals = []
   }
 
   assert {
@@ -189,11 +203,12 @@ run "eu_prod_profile_persists_governance_state_on_every_write" {
   command = plan
 
   variables {
-    environment            = var.eu_prod["environment"]
-    region                 = var.eu_prod["region"]
-    zone                   = var.eu_prod["zone"]
-    cage_deployment_region = var.eu_prod["cage_deployment_region"]
-    enforce_in_dev         = lookup(var.eu_prod, "enforce_in_dev", "false") == "true"
+    environment                   = var.eu_prod["environment"]
+    region                        = var.eu_prod["region"]
+    zone                          = var.eu_prod["zone"]
+    cage_deployment_region        = var.eu_prod["cage_deployment_region"]
+    enforce_in_dev                = lookup(var.eu_prod, "enforce_in_dev", "false") == "true"
+    live_test_operator_principals = []
   }
 
   assert {
@@ -213,11 +228,12 @@ run "apac_prod_profile_persists_governance_state_on_every_write" {
   command = plan
 
   variables {
-    environment            = var.apac_prod["environment"]
-    region                 = var.apac_prod["region"]
-    zone                   = var.apac_prod["zone"]
-    cage_deployment_region = var.apac_prod["cage_deployment_region"]
-    enforce_in_dev         = lookup(var.apac_prod, "enforce_in_dev", "false") == "true"
+    environment                   = var.apac_prod["environment"]
+    region                        = var.apac_prod["region"]
+    zone                          = var.apac_prod["zone"]
+    cage_deployment_region        = var.apac_prod["cage_deployment_region"]
+    enforce_in_dev                = lookup(var.apac_prod, "enforce_in_dev", "false") == "true"
+    live_test_operator_principals = []
   }
 
   assert {
@@ -238,8 +254,9 @@ run "prod_tier_without_compliance_flags_keeps_aof_always" {
   command = plan
 
   variables {
-    environment    = "prod"
-    enforce_in_dev = false
+    environment                   = "prod"
+    enforce_in_dev                = false
+    live_test_operator_principals = []
   }
 
   assert {

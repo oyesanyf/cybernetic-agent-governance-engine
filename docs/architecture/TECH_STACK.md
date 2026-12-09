@@ -19,7 +19,6 @@
 | Language                      | Version             | License        | Role                                                                           | Governance Justification & Primary Locations                                       |
 | ----------------------------- | ------------------- | -------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
 | **Python**                    | $\ge 3.10, < 3.13$  | PSF License    | Primary backend language; all agents, inference gateway, compliance bridge     | Broad ecosystem for agent orchestration, typing, async I/O; `src/gateway/`, `src/compliance_bridge/`, `src/governed_financial_advisor/` |
-| **TypeScript / React**        | React 18 / TS 5.x   | MIT            | AgentSight UI frontend                                                         | Strict type safety for governance dashboard state; `src/agentsight-ui/`            |
 | **Rego**                      | OPA built-in        | Apache-2.0     | Policy-as-code; symbolic governance enforcement                                | Declarative, side-effect-free policy evaluation; domain `<domain>.governance` packages under each plugin's `opa/` directory (e.g. [`src/cage_finance/opa/trade_governance.rego`](../../src/cage_finance/opa/trade_governance.rego), [`src/cage_healthcare/opa/dosing_governance.rego`](../../src/cage_healthcare/opa/dosing_governance.rego)) |
 | **Colang 2.x**                | NeMo Guardrails 2.x | Apache-2.0     | Dialog-flow safety rails and guardrail definitions                             | Event-driven conversational safety rails; `config/rails/definitions.co`, `config/rails/main_logic.co` |
 | **HCL (Terraform)**           | $\ge 1.5$           | MPL-2.0 / BSL  | Infrastructure-as-code; GKE, IAM, secrets, storage provisioning                | Reproducible, auditable cloud topology; `infra/modules/`, `infra/targets/`         |
@@ -195,17 +194,19 @@ The policy-enforcement-point client is shipped as a standalone, independently in
 
 | Attribute | Value |
 | --------- | ----- |
-| **Distribution name** | `cage-client` v0.3.0 (Apache-2.0) |
+| **Distribution name** | `cage-client` v0.6.0 (Apache-2.0) |
 | **Source root** | [`packages/cage-client/src/cage_client/`](../../packages/cage-client/src/cage_client) |
 | **Runtime dependencies** | `httpx>=0.27.0`, `pydantic>=2.0.0`, `cryptography>=41.0.0` — three packages only |
 | **Optional extras** | `langgraph` (`langgraph`, `langchain-core`), `http2` (`h2`), `all` |
 | **Python floor** | $\ge 3.10$ |
 | **Build command** | `make build-client-sdk` (`cd packages/cage-client && uv build`) |
 
-Modules, all rooted at [`packages/cage-client/src/cage_client/`](../../packages/cage-client/src/cage_client): `core.py` exposes `CageClient.validate_action()` and `enforce_verification_posture()`; `transport.py` and `envelope.py` carry the wire layer; `jwks.py` (`JwksKeyResolver`) resolves signing keys out-of-band by `kid` from `GET /governance/.well-known/jwks.json`; `crypto.py` verifies envelope signatures (accepting only `ES256` and `EdDSA`), computes RFC 8785 `subject.action_hash` bindings (`compute_expected_action_hash()`), and generates W3C `traceparent` headers (`generate_w3c_traceparent()`); `_jcs/` provides pure-stdlib RFC 8785 JSON canonicalization; `exceptions.py` defines `PolicyViolationException`, `DeferralPending`, `RoutingSealVerificationError` and the `CageGatewayError` base; and the `adapters` subpackage provides the `@cage_guard` LangGraph decorator.
+Modules, all rooted at [`packages/cage-client/src/cage_client/`](../../packages/cage-client/src/cage_client): `core.py` exposes `CageClient.validate_action()` (verifying every HTTP `200` and HTTP `403` preview `GovernanceEnvelope` and rejecting unsigned `202`/`409`/`422` and non-envelope `403` responses fail-closed) and `enforce_verification_posture()` (failing closed whenever `CAGE_ENV` is unset, `"local"`, or enforcing); `transport.py` and `envelope.py` carry the wire layer; `jwks.py` (`JwksKeyResolver`) resolves signing keys out-of-band by `kid` from `GET /governance/.well-known/jwks.json`; `crypto.py` verifies envelope signatures (accepting only `ES256` and `EdDSA`), computes RFC 8785 `subject.action_hash` bindings (`compute_expected_action_hash()`), and generates W3C `traceparent` headers (`generate_w3c_traceparent()`); `_jcs/` provides pure-stdlib RFC 8785 JSON canonicalization; and `exceptions.py` defines `PolicyViolationException`, `DeferralPending`, `RoutingSealVerificationError` and the `CageGatewayError` base (the legacy `@cage_guard` decorator was retired in `v0.5.0`, `POAM-2026-251`).
 
 > [!NOTE]
-> [`packages/cage-client/`](../../packages/cage-client) is the only source tree for `cage-client`; the in-tree mirror at `23b8c397:src/gateway/client` is retired. The reference advisor's `GatewayClient` ([`gateway_client.py`](../../src/governed_financial_advisor/infrastructure/gateway_client.py)) installs the `client-v0.3.0` release wheel (`[tool.uv.sources]` in `pyproject.toml`) and verifies every governance envelope through it before routing on the verdict. [`scripts/check_client_sdk_sync.py`](../../scripts/check_client_sdk_sync.py) fails in CI if the mirror returns, if anything imports it, or if the advisor stops importing the wheel.
+> [`packages/cage-client/`](../../packages/cage-client) is the only source tree for `cage-client`; the in-tree mirror at `23b8c397:src/gateway/client` is retired. The reference advisor's `GatewayClient` ([`gateway_client.py`](../../src/governed_financial_advisor/infrastructure/gateway_client.py)) installs `cage-client` as a built non-editable wheel (`[tool.uv.sources]` in `pyproject.toml`, `editable = false`) and verifies every HTTP `200` and HTTP `403` governance envelope through it before routing on the verdict or refreshing policy pins. [`scripts/check_client_sdk_sync.py`](../../scripts/check_client_sdk_sync.py) fails in CI if the mirror returns, if anything imports it, if the advisor stops importing the wheel, if an editable install or `site-packages` SHA-256 drift is detected, or if `[tool.cage.release].status` disagrees with `client-v*` git tags.
+>
+> *Known limitation (`.git` ref state vs. worktree snapshots):* Release-tag parity reads `client-v*` tags directly from `.git` rather than the checked-out worktree — the first gate check whose ground truth includes `.git` refs (the same limitation applies to git notes or any other non-worktree `.git` state). Full `fetch-depth: 0` CI checkouts include all tags; snapshot-based or mirror test runners must sync `refs/tags/*` (non-pruning, after running `git fetch --tags` locally) alongside the snapshot ref so stale tag caches cannot mask drift or reject newly published releases.
 
 ### 5.3 Standalone Offline Evaluation & Skill Certification Plane (`src/eval_harness/`)
 
@@ -222,16 +223,9 @@ CAGE's offline evaluation, 3P skill certification, and post-training alignment s
 
 ---
 
-## 6. Frontend Stack (AgentSight UI)
+## 6. Frontend Stack (Retired — `POAM-2026-193`)
 
-| Technology            | License | Role                  | Details                                                                            |
-| --------------------- | ------- | --------------------- | ---------------------------------------------------------------------------------- |
-| **React 18**          | MIT     | UI framework          | TypeScript; functional components; hooks-based state management                    |
-| **Vite**              | MIT     | Build tool            | Dev server `:5173`; config in `src/agentsight-ui/vite.config.ts`                   |
-| **TypeScript**        | Apache-2.0 | Type safety        | Strict mode enabled; `src/agentsight-ui/tsconfig.app.json`                         |
-| **Zod**               | MIT     | Schema validation     | Runtime boundary validation for `GovernanceCode` and API payloads                  |
-| **SSE (EventSource)** | Web Std | Real-time events      | Consumes `{BACKEND_URL}/v1/events/stream` with 5s polling fallback                  |
-| **protobuf-js**       | BSD-3-Clause | Proto deserialization | Deserialization of binary governance protobuf events in browser                    |
+The dormant React/Vite AgentSight UI (`896f7594:src/agentsight-ui/`), local Compose stack (`896f7594:deployment/agentsight/`), and Terraform module (`896f7594:infra/modules/agentsight_ui/`) were retired under `POAM-2026-193`. Compliance Bridge continues to publish real-time SSE governance events via `/v1/events/stream`.
 
 ---
 
@@ -242,10 +236,10 @@ CAGE's offline evaluation, 3P skill certification, and post-training alignment s
 | **Google Kubernetes Engine (GKE)**  | Runtime platform       | `governance-stack` namespace; regional cluster in prod, zonal in dev/staging; four node pools (`general`, `general-spot`, `gpu-l4`, local-SSD `clickhouse`) |
 | **GKE Dataplane V2 + FQDNNetworkPolicy** | Network policy     | Default-deny L3/L4 `NetworkPolicy` plus `FQDNNetworkPolicy` (`networking.gke.io/v1alpha1`) egress allowlists in [`network_policy.tf`](../../infra/targets/gcp-gke/network_policy.tf); DNS egress limited to kube-dns and Cloud DNS |
 | **Linkerd + Google CAS**            | Service mesh           | mTLS workload identity for all pods in the namespace; trust anchor in Google CAS ([`service_mesh`](../../infra/modules/service_mesh)) |
-| **Terraform**                       | Infrastructure-as-code | `infra/modules/` (21 shared modules) + [`infra/targets/gcp-gke/`](../../infra/targets/gcp-gke/main.tf); `hashicorp/google ~> 6.43` |
+| **Terraform**                       | Infrastructure-as-code | `infra/modules/` (23 shared modules) + [`infra/targets/gcp-gke/`](../../infra/targets/gcp-gke/main.tf); `hashicorp/google ~> 6.43` |
 | **Perimeter**                       | Supply chain & edge    | In [`perimeter.tf`](../../infra/targets/gcp-gke/perimeter.tf): Binary Authorization (`REQUIRE_ATTESTATION`, KMS-backed attestor) in the staging and prod profiles; images pinned by `@sha256:` via `var.image_digests`. Declared there but not in force in any shipped profile (POAM-2026-169): VPC Service Controls and Cloud DNS (`enable_vpc_sc` and `enable_cloud_dns` default to `false`), the Cloud Armor policy (created, but nothing attaches it to a backend), and `module.vpc_network` (creates a VPC the cluster does not use) |
 | **Docker**                          | Containerization       | Multi-stage builds; root `Dockerfile`, `src/gateway/Dockerfile`, and `deployment/docker/Dockerfile.{vllm,nemo,opa,lula-*}` |
-| **Google Cloud Build**              | CI/CD                  | [`deployment/docker/cloudbuild.image.yaml`](../../deployment/docker/cloudbuild.image.yaml) (`gateway`, `governed-financial-advisor`, `compliance-bridge`, `nemo-guardrails`, `agentsight-ui`, `cage-opa`), [`cloudbuild.vllm.yaml`](../../deployment/docker/cloudbuild.vllm.yaml), and [`cloudbuild.lula.yaml`](../../deployment/docker/cloudbuild.lula.yaml) running as `cage-cloudbuild-<env>` and signing Binary Authorization attestations via [`scripts/attest_image.sh`](../../scripts/attest_image.sh) |
+| **Google Cloud Build**              | CI/CD                  | [`deployment/docker/cloudbuild.image.yaml`](../../deployment/docker/cloudbuild.image.yaml) (`gateway`, `governed-financial-advisor`, `compliance-bridge`, `nemo-guardrails`, `cage-opa`), [`cloudbuild.vllm.yaml`](../../deployment/docker/cloudbuild.vllm.yaml), and [`cloudbuild.lula.yaml`](../../deployment/docker/cloudbuild.lula.yaml) running as `cage-cloudbuild-<env>` and signing Binary Authorization attestations via [`scripts/attest_image.sh`](../../scripts/attest_image.sh) |
 | **uv / uv_build**                   | Build system           | Fast Python package installer, lockfile resolver, and build backend                                  |
 | **Kubernetes Secrets**              | Secret storage         | Kubernetes-native `Secret` objects provisioned via Terraform; no runtime secret manager dependency    |
 | **Google Cloud Storage (GCS)**      | Artifact storage       | Primary storage SDK (`google-cloud-storage`); retention-locked, CMEK-encrypted evidence WORM bucket ([`worm_bucket`](../../infra/modules/worm_bucket)) for OSCAL results and evidence archives; model-weight bucket for vLLM |
@@ -278,7 +272,7 @@ CAGE's offline evaluation, 3P skill certification, and post-training alignment s
 | **Compliance Metrics**  | Langfuse                     | Dual-project setup; sovereign regional telemetry instances (`us-central1`, `europe-west1`, `asia-southeast1`)               |
 | **Operational & Safety Metrics** | Prometheus / GKE Managed Prometheus (GMP) | NIST SP 800-53 AU-12 (`monitoring_config.managed_prometheus` in [`infra/modules/gcp_gke_cluster/main.tf`](../../infra/modules/gcp_gke_cluster/main.tf)); `/metrics` scrape via Terraform-reconciled `PodMonitoring/gateway-metrics` ([`infra/modules/gateway/metrics-monitors/templates/monitors.yaml`](../../infra/modules/gateway/metrics-monitors/templates/monitors.yaml)) validated by [`compliance/lula/lula-validation-metrics.yaml`](../../compliance/lula/lula-validation-metrics.yaml); covers CBF safety/replication, FTRA boundary checks, MCP rate limiting, and evidence stream/custody/verification |
 | **Real-time Events**    | Server-Sent Events (SSE)     | `GovernanceEventBus`; `asyncio.Queue(maxsize=128)` back-pressure                                                          |
-| **Kernel Monitoring**   | eBPF DaemonSet (AgentSight)  | OpenSSL uprobes; syscall interception; `python3` process targeting                                                         |
+| **Kernel Monitoring**   | Retired (`POAM-2026-193`; `POAM-021`) | Dormant eBPF Compose config (`896f7594:deployment/agentsight/`) and UI removed; replacement process monitoring tracked under `POAM-021` |
 | **Sampling**            | 1% general / 100% governance | All governance decisions sampled at 100%; general traces sampled at 1%                                                     |
 
 ---
@@ -299,7 +293,7 @@ CAGE's offline evaluation, 3P skill certification, and post-training alignment s
 
 | Protocol / Standard            | Usage                                                                             |
 | ------------------------------ | --------------------------------------------------------------------------------- |
-| **gRPC (proto3)**              | Gateway $\leftrightarrow$ AgentSight UI; `Chat` and `ExecuteTool` RPCs defined in `src/gateway/protos/gateway.proto` |
+| **gRPC (proto3)**              | Gateway gRPC server (`Chat` and `ExecuteTool` RPCs defined in `src/gateway/protos/gateway.proto`; dormant AgentSight UI consumer retired under `POAM-2026-193`) |
 | **OpenAI-compatible REST API** | Local vLLM endpoint; `POST /v1/chat/completions` used by all model consumers      |
 | **Server-Sent Events (SSE)**   | MCP transport (`FastMCP`); compliance event streaming from `GovernanceEventBus`   |
 | **W3C Traceparent**            | Distributed trace propagation across the MCP SSE boundary via `patch_mcp_tools()` |

@@ -133,9 +133,17 @@ run with it plans the same compliance posture as `deploy_all.sh`. A direct `plan
 `apply` stops unless you supply `authorized_networks` and distinct
 `langfuse_compliance_*` keys (`POAM-2026-174`, `POAM-2026-126`, `POAM-019`). The
 teardown above needs neither: those checks are resource preconditions, which
-Terraform reports only as warnings while refreshing for a destroy. A plan with
-`-target` skips them unless it targets them, because nothing depends on them
-(`POAM-2026-180`).
+Terraform reports only as warnings while refreshing for a destroy. Because
+`module.gke` declares `depends_on` on `terraform_data.control_plane_access_guard`
+(and `terraform_data.enforcing_cluster_controls_guard`) and `module.app_secrets`
+declares `depends_on` on `terraform_data.poam_019_empty_key_guard` and
+`terraform_data.poam_019_shared_key_guard` in
+[`main.tf`](../../infra/targets/gcp-gke/main.tf), targeted plans such as
+`-target=module.gke` and `-target=module.app_secrets` still enforce those guards
+([`posture_guards.tftest.hcl`](../../infra/targets/gcp-gke/tests/posture_guards.tftest.hcl),
+`POAM-2026-180`). The residual lockout risk is supplying a **partial** non-empty
+`authorized_networks` list, which satisfies the guard while dropping omitted live
+CIDRs on apply.
 
 See [`infra/targets/gcp-gke/staging.tfvars`](../../infra/targets/gcp-gke/staging.tfvars)
 for full configuration and [`scripts/staging_lifecycle.sh`](../../scripts/staging_lifecycle.sh)
@@ -237,23 +245,22 @@ Instead of waiting for a 24-hour staging retention floor or manually deleting WO
 ## Cloud Build Configuration Files & Attestation Contract
 
 All Cloud Build configs live under `deployment/docker/`.
-[`scripts/build_images.sh`](../../scripts/build_images.sh) submits [`deployment/docker/cloudbuild.image.yaml`](../../deployment/docker/cloudbuild.image.yaml) in parallel across `name|dockerfile` pairs (`governed-financial-advisor`, `gateway`, `agentsight-ui`, `compliance-bridge`, `nemo-guardrails`) plus [`deployment/docker/cloudbuild.vllm.yaml`](../../deployment/docker/cloudbuild.vllm.yaml) (`E2_HIGHCPU_32`, 40-minute timeout) under the dedicated least-privilege service account `cage-cloudbuild-<env>@<PROJECT_ID>.iam.gserviceaccount.com` ([`infra/targets/gcp-gke/iam.tf`](../../infra/targets/gcp-gke/iam.tf)).
+[`scripts/build_images.sh`](../../scripts/build_images.sh) submits [`deployment/docker/cloudbuild.image.yaml`](../../deployment/docker/cloudbuild.image.yaml) in parallel across `name|dockerfile` pairs (`governed-financial-advisor`, `gateway`, `compliance-bridge`, `nemo-guardrails`) plus [`deployment/docker/cloudbuild.vllm.yaml`](../../deployment/docker/cloudbuild.vllm.yaml) (`E2_HIGHCPU_32`, 40-minute timeout) under the dedicated least-privilege service account `cage-cloudbuild-<env>@<PROJECT_ID>.iam.gserviceaccount.com` ([`infra/targets/gcp-gke/iam.tf`](../../infra/targets/gcp-gke/iam.tf)).
 
 | Config / Script | Scope | Required Substitutions / Args |
 |---------|------------|---------------|
-| [`deployment/docker/cloudbuild.image.yaml`](../../deployment/docker/cloudbuild.image.yaml) | Generic build → push → attest template (`gateway`, `governed-financial-advisor`, `compliance-bridge`, `nemo-guardrails`, `agentsight-ui`, `cage-opa`) | `_IMAGE_NAME`, `_DOCKERFILE`, `_SHORT_SHA` (optional: `_ENVIRONMENT=staging`, `_KMS_LOCATION=us-central1`, `_KMS_KEY_VERSION=1`) |
+| [`deployment/docker/cloudbuild.image.yaml`](../../deployment/docker/cloudbuild.image.yaml) | Generic build → push → attest template (`gateway`, `governed-financial-advisor`, `compliance-bridge`, `nemo-guardrails`, `cage-opa`) | `_IMAGE_NAME`, `_DOCKERFILE`, `_SHORT_SHA` (optional: `_ENVIRONMENT=staging`, `_KMS_LOCATION=us-central1`, `_KMS_KEY_VERSION=1`) |
 | [`deployment/docker/cloudbuild.vllm.yaml`](../../deployment/docker/cloudbuild.vllm.yaml) | vLLM streamer (`E2_HIGHCPU_32`, `2400s` timeout) | `_SHORT_SHA` (optional: `_ENVIRONMENT`, `_KMS_LOCATION`, `_KMS_KEY_VERSION`) |
 | [`deployment/docker/cloudbuild.lula.yaml`](../../deployment/docker/cloudbuild.lula.yaml) | Lula validation runner (`0.16.0`) | `_SHORT_SHA` (optional: `_ENVIRONMENT`, `_KMS_LOCATION`, `_KMS_KEY_VERSION`) |
 | [`scripts/attest_image.sh`](../../scripts/attest_image.sh) | Canonical Binary Authorization attestation step | `<image:tag> [environment] [kms_location] [kms_key_version]` (`PROJECT_ID` env); runs `gcloud beta container binauthz attestations sign-and-create` and fails closed if `binauthz attestations list` returns no occurrence |
 | [`scripts/render_image_digests.sh`](../../scripts/render_image_digests.sh) | Resolves each image built for a git SHA (and each mirrored third-party image) to its `@sha256:` digest and writes the `image_digests` var file Terraform reads. No fallback to another build's image: an image not built for that SHA is left out and named, and the plan refuses a map missing an image the profile deploys | `[--output PATH\|-] [short_sha]` (`PROJECT_ID` env); default output `infra/targets/gcp-gke/image_digests.<short_sha>.tfvars.json` (gitignored) |
 
-`scripts/build_images.sh` builds and attests, in parallel via Cloud Build, the images named in `IMAGES` (default: all six). `deploy_all.sh` passes the images the profile deploys, so staging under `inference_backend = "none"` builds no vLLM, advisor or NeMo image:
+`scripts/build_images.sh` builds and attests, in parallel via Cloud Build, the images named in `IMAGES` (default: all five). `deploy_all.sh` passes the images the profile deploys, so staging under `inference_backend = "none"` builds no vLLM, advisor or NeMo image:
 1. `governed-financial-advisor` (root `Dockerfile`; consumed by the in-cluster `governed_advisor` GKE Deployment)
 2. `gateway` (`src/gateway/Dockerfile`)
-3. `agentsight-ui` (`src/agentsight-ui/Dockerfile`)
-4. `compliance-bridge` (`src/compliance_bridge/Dockerfile`)
-5. `nemo-guardrails` (`deployment/docker/Dockerfile.nemo`)
-6. `vllm-streamer` (`deployment/docker/cloudbuild.vllm.yaml`)
+3. `compliance-bridge` (`src/compliance_bridge/Dockerfile`)
+4. `nemo-guardrails` (`deployment/docker/Dockerfile.nemo`)
+5. `vllm-streamer` (`deployment/docker/cloudbuild.vllm.yaml`)
 
 All images are tagged strictly with immutable `:<short-sha>` tags (never `:latest` or fallback `"v1"`), pushed to `gcr.io/<PROJECT_ID>/<image-name>`, and attested via [`scripts/attest_image.sh`](../../scripts/attest_image.sh). No digest, registry path or project ID is committed (POAM-2026-131): a digest names an image in one registry, so `deploy_all.sh` builds, then renders the digests with [`scripts/render_image_digests.sh`](../../scripts/render_image_digests.sh), and only then plans. The saved plan pins exactly what was built. `var.image_digests` has no default, so a plan without the rendered file stops with `No value for required variable`, quoting the render command from the declaration line. To deploy an earlier build without rebuilding, pass `--image-sha=<sha>`. To reuse one image across builds (for example the 40-minute vLLM image), pass its digest-pinned reference through the matching override, such as `--var vllm_image=gcr.io/<PROJECT_ID>/vllm-streamer@sha256:<digest>`.
 
@@ -307,7 +314,7 @@ Background deployments write logs to `/tmp/cage-deploy-*.log` and their PIDs to
 
 - [ ] `CAGE_DEPLOYMENT_REGION` set correctly (`US_FED` / `EU_ECB` / `APAC_MAS`)
 - [ ] `.env` populated (copy `.env.example` to `.env` if needed)
-- [ ] `infra/targets/gcp-gke/terraform.auto.tfvars` will be created or merged by
+- [ ] Gitignored `terraform.auto.tfvars` under [`infra/targets/gcp-gke/`](../../infra/targets/gcp-gke/) (see [`terraform.auto.tfvars.example`](../../infra/targets/gcp-gke/terraform.auto.tfvars.example)) will be created or merged by
       `scripts/gen_tfvars.py`, which rewrites only `otel_exporter_otlp_headers`
       and keeps every other assignment, such as `authorized_networks`
       (gcp-gke target only — do not commit this file)
@@ -417,7 +424,7 @@ Successful staging deployments have run under personal human credentials (Owner 
 
 ### Authorized Networks Lockout (POAM-2026-126)
 
-In every staging and prod plan, and in a dev plan with a compliance flag (`local.enforcing_posture`, POAM-2026-181), `terraform_data.control_plane_access_guard` in [`infra/targets/gcp-gke/main.tf`](../../infra/targets/gcp-gke/main.tf) (POAM-2026-126, AC-3 / SC-7) refuses a plan whose `authorized_networks` list is empty or contains a `/0`. The GKE control plane's public endpoint then accepts only the listed CIDRs, plus the cluster's own node, Pod and Service ranges. A plan targeted at `module.gke` skips the guard, because the cluster does not depend on it (POAM-2026-180). Committed profiles such as `staging.tfvars` deliberately set no operator address.
+In every staging and prod plan, and in a dev plan with a compliance flag (`local.enforcing_posture`, POAM-2026-181), `terraform_data.control_plane_access_guard` in [`infra/targets/gcp-gke/main.tf`](../../infra/targets/gcp-gke/main.tf) (POAM-2026-126, AC-3 / SC-7) refuses a plan whose `authorized_networks` list is empty or contains a `/0`. The GKE control plane's public endpoint then accepts only the listed CIDRs, plus the cluster's own node, Pod and Service ranges. Because `module.gke` declares `depends_on = [terraform_data.control_plane_access_guard, terraform_data.enforcing_cluster_controls_guard]`, a plan targeted at `module.gke` (`-target=module.gke`) **still enforces** the guard (verified by [`posture_guards.tftest.hcl`](../../infra/targets/gcp-gke/tests/posture_guards.tftest.hcl), `POAM-2026-180`). The residual lockout risk is supplying a **partial** non-empty `authorized_networks` list when populating `terraform.auto.tfvars`, which passes the guard while dropping omitted live CIDRs on apply — copy all existing `masterAuthorizedNetworksConfig` CIDRs plus your current deployer egress IP. Committed profiles such as `staging.tfvars` deliberately set no operator address.
 - **Plan refused**: An empty list fails the plan with `[POAM-2026-126] AC-3 control-plane access: ...` before anything changes.
 - **Lockout symptom**: From an address that is not on the list, `kubectl` and Terraform's `kubernetes` / `helm` providers cannot reach the endpoint; the connection typically times out (`dial tcp <endpoint>:443: i/o timeout`) rather than being refused or rejected as unauthorized. A deployer whose egress address has changed (new network, VPN on or off) hits this on the next apply.
 - **Deploy prerequisite**: Pass the public egress CIDR of the deployer's workstation or CI runner to `deploy_all.sh`, which applies `--var` after the profile, or export it as `TF_VAR_authorized_networks`:

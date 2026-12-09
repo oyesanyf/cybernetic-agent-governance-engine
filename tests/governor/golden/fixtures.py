@@ -36,6 +36,7 @@ from src.gateway.core.policy import OPAClient
 from src.gateway.governance.classification_engine import ClassificationEngine
 from src.gateway.governance.contracts import (
     ConsensusProvider,
+    ReadOnlyTier,
     SafetyFilter,
     Violation,
     ViolationKind,
@@ -47,6 +48,11 @@ from src.gateway.governance.ftra.models import (
 )
 from src.gateway.governance.governor.governor import SymbolicGovernor
 from src.gateway.governance.narrower import Narrower, NarrowerRegistry, NarrowingResult
+from src.gateway.governance.safety.barrier_tier import (
+    BarrierCheckResult,
+    BarrierCommitResult,
+    BarrierFailureKind,
+)
 from src.gateway.governance.stpa_validator import STPAValidator
 from tests.fixtures.governor import make_governor
 
@@ -68,13 +74,15 @@ class Scenario:
     ftra_classification: TerminalClassification = TerminalClassification.READ_ONLY
     ftra_registry_state: RegistryState = RegistryState.REGISTERED
 
-    stpa_violations: list[str] = field(default_factory=list)
+    stpa_violations: list[Any] = field(default_factory=list)
+    domain_violations: list[Violation] = field(default_factory=list)
 
     opa_decision: str = "ALLOW"
     opa_raises: Exception | None = None
 
     cbf_allowed: bool = True
     cbf_reason: str = "SAFE"
+    cbf_failure_kind: BarrierFailureKind | None = None
     cbf_raises: Exception | None = None
 
     consensus_status: str = "APPROVE"
@@ -136,7 +144,16 @@ def build_governor_for_scenario(
 
     # 2. STPA Validator (SYNCHRONOUS!)
     mock_stpa = MagicMock(spec=STPAValidator)
-    mock_stpa.validate = MagicMock(return_value=list(scenario.stpa_violations))
+    if scenario.narrow_enabled and scenario.register_narrower:
+        mock_stpa.validate = MagicMock(
+            side_effect=lambda _a, params, **_kw: (
+                []
+                if float(params.get("amount", 0)) <= 1000.0
+                else list(scenario.stpa_violations)
+            )
+        )
+    else:
+        mock_stpa.validate = MagicMock(return_value=list(scenario.stpa_violations))
     collaborators["stpa_validator.validate"] = mock_stpa.validate
 
     # 3. Consensus Provider
@@ -177,6 +194,43 @@ def build_governor_for_scenario(
     mock_cbf_backend.verify_action = AsyncMock(
         return_value=scenario.cbf_reason if not scenario.cbf_allowed else "SAFE"
     )
+    if scenario.cbf_failure_kind is not None:
+
+        async def _check_barrier(
+            action_name: str, payload: dict[str, Any]
+        ) -> BarrierCheckResult:
+            verdict = await mock_cbf_backend.verify_action(action_name, payload)
+            if verdict == "SAFE":
+                return BarrierCheckResult(safe=True, message="SAFE")
+            return BarrierCheckResult(
+                safe=False,
+                message=str(verdict),
+                failure_kind=scenario.cbf_failure_kind,
+            )
+
+        async def _commit_barrier_checked(
+            action_name: str,
+            payload: dict[str, Any],
+            governance_signature: str = "",
+            *,
+            debit_id: str | None = None,
+        ) -> BarrierCommitResult:
+            committed, reason, mag = await mock_cbf_backend.atomic_verify_and_commit(
+                action_name, payload, governance_signature, debit_id=debit_id
+            )
+            if committed:
+                return BarrierCommitResult(
+                    committed=True, message=reason, magnitude=mag
+                )
+            return BarrierCommitResult(
+                committed=False,
+                message=reason,
+                magnitude=0.0,
+                failure_kind=scenario.cbf_failure_kind,
+            )
+
+        mock_cbf_backend.check_barrier = _check_barrier
+        mock_cbf_backend.commit_barrier_checked = _commit_barrier_checked
     collaborators["cbf.verify_action"] = mock_cbf_backend.verify_action
     collaborators["cbf.atomic_verify_and_commit"] = (
         mock_cbf_backend.atomic_verify_and_commit
@@ -229,20 +283,45 @@ def build_governor_for_scenario(
     # Bounding Tier
     mock_bounding_registry = MagicMock()
     mock_bounding_registry.evaluate_all = MagicMock(
-        return_value=(scenario.bounding_results, None)
+        return_value=list(scenario.bounding_results)
     )
     collaborators["bounding_registry.evaluate_all"] = (
         mock_bounding_registry.evaluate_all
     )
     bounding_tier = BoundingContractTierPlugin(mock_bounding_registry)
 
-    domain_tiers = (
+    domain_tiers_list: list[Any] = [
         bounding_tier,
         cbf_tier,
         fiscal_tier,
         consensus_tier,
         causal_tier,
-    )
+    ]
+    if scenario.domain_violations:
+
+        class _ScenarioDomainTier(ReadOnlyTier):
+            tier_name = "domain_rule"
+            claimed_actions = frozenset({scenario.action})
+
+            @property
+            def order(self) -> int:
+                return 3
+
+            def claims_action(self, action: str, params: dict[str, Any]) -> bool:
+                return action == scenario.action
+
+            async def evaluate(self, action: str, params: dict[str, Any]):
+                if (
+                    scenario.narrow_enabled
+                    and scenario.register_narrower
+                    and float(params.get("amount", 0)) <= 1000.0
+                ):
+                    return []
+                return list(scenario.domain_violations)
+
+        domain_tiers_list.append(_ScenarioDomainTier())
+
+    domain_tiers = tuple(domain_tiers_list)
 
     governor = make_governor(
         opa=mock_opa,
@@ -311,6 +390,7 @@ SCENARIOS: list[Scenario] = [
         params={"symbol": "AAPL", "amount": 100.0, "confidence": 0.99},
         cbf_allowed=False,
         cbf_reason="RECONCILIATION_UNAVAILABLE: ledger sync timeout",
+        cbf_failure_kind=BarrierFailureKind.RECONCILIATION_UNAVAILABLE,
     ),
     # 5. CBF Refusal: Fence epoch regression
     Scenario(
@@ -320,6 +400,7 @@ SCENARIOS: list[Scenario] = [
         params={"symbol": "AAPL", "amount": 100.0, "confidence": 0.99},
         cbf_allowed=False,
         cbf_reason="Fence epoch regression: current 5 < seen 6",
+        cbf_failure_kind=BarrierFailureKind.RECONCILIATION_DRIFT,
     ),
     # 6. OPA DENY
     Scenario(
@@ -484,7 +565,13 @@ SCENARIOS: list[Scenario] = [
         id="26_bounding_hard_block",
         description="Bounding tier contracts return HARD_BLOCK",
         action="execute_trade_bounded",
-        params={"symbol": "AAPL", "amount": 100.0, "confidence": 0.99},
+        params={
+            "symbol": "AAPL",
+            "amount": 100.0,
+            "confidence": 0.99,
+            "side": "buy",
+            "venue": "NYSE",
+        },
         bounding_results=[
             ContractResult(
                 contract_id="B1",
@@ -499,7 +586,13 @@ SCENARIOS: list[Scenario] = [
         id="27_bounding_hitl_escalate",
         description="Bounding tier contracts return HITL_ESCALATE",
         action="execute_trade_bounded",
-        params={"symbol": "AAPL", "amount": 100.0, "confidence": 0.99},
+        params={
+            "symbol": "AAPL",
+            "amount": 100.0,
+            "confidence": 0.99,
+            "side": "buy",
+            "venue": "NYSE",
+        },
         bounding_results=[
             ContractResult(
                 contract_id="B6",
@@ -563,12 +656,12 @@ SCENARIOS: list[Scenario] = [
         description="Narrowable violation clamped by narrower plugin",
         action="execute_trade",
         params={"symbol": "AAPL", "amount": 25000.0, "confidence": 0.99},
-        stpa_violations=[
+        domain_violations=[
             Violation(
-                tier="stpa",
+                tier="domain_rule",
                 code="TEST_VIOLATION",
                 message="amount exceeds limit",
-                kind=ViolationKind.HARD,
+                kind=ViolationKind.NARROWABLE,
             )
         ],
         narrow_enabled=True,
@@ -580,12 +673,12 @@ SCENARIOS: list[Scenario] = [
         description="Narrowable violation without registered narrower falls back to DENY",
         action="execute_trade",
         params={"symbol": "AAPL", "amount": 25000.0, "confidence": 0.99},
-        stpa_violations=[
+        domain_violations=[
             Violation(
-                tier="stpa",
+                tier="domain_rule",
                 code="TEST_VIOLATION",
                 message="amount exceeds limit",
-                kind=ViolationKind.HARD,
+                kind=ViolationKind.NARROWABLE,
             )
         ],
         narrow_enabled=True,
@@ -597,12 +690,12 @@ SCENARIOS: list[Scenario] = [
         description="Narrowable violation with narrow disabled falls back to DENY",
         action="execute_trade",
         params={"symbol": "AAPL", "amount": 25000.0, "confidence": 0.99},
-        stpa_violations=[
+        domain_violations=[
             Violation(
-                tier="stpa",
+                tier="domain_rule",
                 code="TEST_VIOLATION",
                 message="amount exceeds limit",
-                kind=ViolationKind.HARD,
+                kind=ViolationKind.NARROWABLE,
             )
         ],
         narrow_enabled=False,

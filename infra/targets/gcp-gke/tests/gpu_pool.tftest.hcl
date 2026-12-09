@@ -15,7 +15,14 @@
 # POAM-2026-132 / Probe #12: plan-time contracts for GPU pool total autoscaling,
 # zero initial node count, and verified regional L4 + g2-standard-8 zones.
 
-mock_provider "google" {}
+mock_provider "google" {
+  mock_data "google_monitoring_notification_channel" {
+    defaults = {
+      enabled = true
+      name    = "projects/cage-test-project/notificationChannels/12345"
+    }
+  }
+}
 mock_provider "helm" {}
 mock_provider "kubernetes" {}
 mock_provider "random" {}
@@ -44,8 +51,15 @@ variables {
 
   # staging.tfvars activates a compliance posture, which needs distinct
   # compliance telemetry keys (POAM-019). Test fixtures, not credentials.
-  langfuse_compliance_public_key = "fake-compliance-public-key"
-  langfuse_compliance_secret_key = "fake-compliance-secret-key"
+  langfuse_compliance_public_key    = "fake-compliance-public-key"
+  langfuse_compliance_secret_key    = "fake-compliance-secret-key"
+  trusted_operator_identities       = ["risk-officer-1@hitl-test.internal", "risk-officer-2@hitl-test.internal"]
+  operator_oidc_issuer              = "https://idp.hitl-test.internal"
+  operator_oidc_audience            = "cage-compliance-bridge"
+  operator_jwks_uri                 = "https://idp.hitl-test.internal/.well-known/jwks.json"
+  operator_webauthn_rp_id           = "console.hitl-test.internal"
+  operator_webauthn_allowed_origins = ["https://console.hitl-test.internal"]
+  live_test_operator_principals     = ["user:qa-operator@hitl-test.internal"]
 }
 
 run "staging_plans_real_gke_module_with_three_verified_zones" {

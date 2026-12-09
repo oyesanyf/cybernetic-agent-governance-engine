@@ -36,6 +36,7 @@ from typing import Any
 import pytest
 
 from src.cage_finance import REGISTERED_ACTIONS
+from src.gateway.governance.commit_outcome import CommitOutcome, CommitStatus
 from src.gateway.governance.decisions import GovernanceDecision
 from src.gateway.governance.ftra.classifier import _load_registry_document
 from src.governed_financial_advisor.graph.nodes import evaluator_node as evaluator_mod
@@ -222,14 +223,35 @@ async def test_invalid_amount_is_sent_back_without_a_dry_run(monkeypatch) -> Non
 
 @pytest.mark.asyncio
 async def test_safety_gate_submits_the_same_payload(monkeypatch) -> None:
+    from cage_client import GovernanceDecision as SdkDecision
+    from cage_client import PreviewResult
+
     seen: dict[str, Any] = {}
 
+    class _Sdk:
+        async def preview(
+            self,
+            *,
+            action: str,
+            parameters: dict[str, Any],
+            agent_id: str,
+            policy_version_id: str | None = None,
+        ) -> PreviewResult:
+            seen.update(
+                action=action,
+                params=parameters,
+                agent_id=agent_id,
+                policy_version_id=policy_version_id,
+            )
+            return PreviewResult(
+                decision=SdkDecision.ALLOWED,
+                gateway_verdict="ALLOW",
+                audit_id="e1",
+            )
+
     class _Client:
-        async def validate_action(
-            self, *, action: str, params: dict[str, Any]
-        ) -> dict[str, Any]:
-            seen.update(action=action, params=params)
-            return {"verdict": GovernanceDecision.ALLOW, "envelope_id": "e1"}
+        async def sdk_client(self) -> _Sdk:
+            return _Sdk()
 
     monkeypatch.setattr(safety_mod, "GatewayClient", _Client)
     plan = {"action": "execute_trade", **_TRADE_STEP["parameters"]}
@@ -275,18 +297,43 @@ async def test_safety_gate_extracts_trade_step_from_structured_execution_plan(
     monkeypatch,
 ) -> None:
     """safety_check_node extracts the trade step from a structured ExecutionPlan dict."""
+    from datetime import datetime, timezone
+
+    from cage_client import GovernanceDecision as SdkDecision
+    from cage_client import GovernanceEnvelope, PreviewResult
+
     seen: dict[str, Any] = {}
+    env = GovernanceEnvelope(
+        envelope_version="3.0",
+        envelope_id="e1",
+        issued_at=datetime.now(timezone.utc),
+        expires_at=datetime.now(timezone.utc),
+        issuer={"service": "cage-gateway"},
+        subject={"action": TRADE_ACTION, "action_hash": "h"},
+        payload={"verdict": "ALLOW", "violations": []},
+        governance_context={"tiers_passed": []},
+        signature={"algorithm": "EdDSA", "kid": "k1", "value": "sig-1"},
+    )
+
+    class _Sdk:
+        async def preview(
+            self,
+            *,
+            action: str,
+            parameters: dict[str, Any],
+            agent_id: str,
+            policy_version_id: str | None = None,
+        ) -> PreviewResult:
+            seen.update(action=action, params=parameters)
+            return PreviewResult(
+                decision=SdkDecision.ALLOWED,
+                gateway_verdict="ALLOW",
+                envelope=env,
+            )
 
     class _Client:
-        async def validate_action(
-            self, *, action: str, params: dict[str, Any]
-        ) -> dict[str, Any]:
-            seen.update(action=action, params=params)
-            return {
-                "verdict": GovernanceDecision.ALLOW,
-                "envelope_id": "e1",
-                "signature": "sig-1",
-            }
+        async def sdk_client(self) -> _Sdk:
+            return _Sdk()
 
     monkeypatch.setattr(safety_mod, "GatewayClient", _Client)
     structured_plan = _plan(_CONFIDENT_TRADE_STEP)
@@ -306,12 +353,18 @@ async def test_safety_gate_extracts_trade_step_from_structured_execution_plan(
 async def test_allow_routing_verdict_reused_across_evaluator_safety_and_tool_guard(
     monkeypatch,
 ) -> None:
-    """A fresh ALLOW verdict from evaluator_node is reused by safety_check_node and gateway_tool_guard."""
-    from langchain_core.messages import AIMessage, ToolMessage
+    """A fresh ALLOW verdict from evaluator_node is reused by safety_check_node and governed_tool_node."""
+    import httpx
+    from cage_client import PreviewResult
+    from langchain_core.messages import AIMessage
 
-    from src.governed_financial_advisor.graph.governance.tool_guard import (
-        gateway_tool_guard,
+    from src.governed_financial_advisor.graph.subgraphs.governed_trader_graph import (
+        guarded_tool_executor_node,
     )
+    from src.governed_financial_advisor.infrastructure.gateway_client import (
+        GatewayClient,
+    )
+    from tests.fixtures.signed_gateway import SignedGatewayStub
 
     _install_dry_run(monkeypatch, "ALLOW")
     structured_plan = _plan(_CONFIDENT_TRADE_STEP)
@@ -325,13 +378,15 @@ async def test_allow_routing_verdict_reused_across_evaluator_safety_and_tool_gua
 
     validate_calls = 0
 
-    class _FailingClient:
-        async def validate_action(
-            self, *, action: str, params: dict[str, Any]
-        ) -> dict[str, Any]:
+    class _FailingSdk:
+        async def preview(self, **kwargs: Any) -> PreviewResult:
             nonlocal validate_calls
             validate_calls += 1
-            raise AssertionError("validate_action should be skipped on fresh ALLOW hit")
+            raise AssertionError("preview should be skipped on fresh ALLOW hit")
+
+    class _FailingClient:
+        async def sdk_client(self) -> _FailingSdk:
+            return _FailingSdk()
 
     monkeypatch.setattr(safety_mod, "GatewayClient", _FailingClient)
 
@@ -346,41 +401,57 @@ async def test_allow_routing_verdict_reused_across_evaluator_safety_and_tool_gua
     assert safety_out["consecutive_denials"] == 0
     assert validate_calls == 0
 
-    from src.governed_financial_advisor.graph.governance import tool_guard as guard_mod
-
-    monkeypatch.setattr(guard_mod, "GatewayClient", _FailingClient)
-
+    GatewayClient._instance = None
+    stub = SignedGatewayStub()
     executed = 0
 
-    async def _fake_executor(state: dict[str, Any]) -> dict[str, Any]:
-        nonlocal executed
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal executed, validate_calls
+        if request.url.path == "/governance/validate-action":
+            validate_calls += 1
+            raise AssertionError("validate-action should be skipped on fresh ALLOW hit")
         executed += 1
-        return {"messages": [ToolMessage(content="EXECUTED", tool_call_id="c1")]}
+        return httpx.Response(
+            200,
+            json={
+                "status": "SUCCESS",
+                "output": "EXECUTED",
+                "outcome": {"status": "EXECUTED", "message": "EXECUTED"},
+            },
+        )
 
-    tool_call = {
-        "name": "execute_trade_action",
-        "id": "c1",
-        "args": {
-            "symbol": "AAPL",
-            "amount": 500.0,
-            "currency": "USD",
-            "confidence": 0.99,
-            "side": "buy",
-        },
-    }
-    guard_out = await gateway_tool_guard("execute_trade", approvable=True)(
-        _fake_executor
-    )(
-        {
-            "messages": [AIMessage(content="", tool_calls=[tool_call])],
-            "routing_verdict_cache": safety_out["routing_verdict_cache"],
-        }
+    client = GatewayClient()
+    client._http = httpx.AsyncClient(
+        transport=httpx.MockTransport(stub.transport_handler(handler)),
+        base_url="http://gateway.test",
     )
-    assert executed == 1
-    assert validate_calls == 0
-    assert guard_out["governance_status"] == "ALLOWED"
-    assert guard_out["governance_envelope"]["verdict"] == "ALLOW"
-    assert guard_out["routing_verdict_cache"] is None
+    try:
+        tool_call = {
+            "name": "execute_trade_action",
+            "id": "c1",
+            "args": {
+                "symbol": "AAPL",
+                "amount": 500.0,
+                "currency": "USD",
+                "confidence": 0.99,
+                "side": "buy",
+            },
+        }
+        cmd = await guarded_tool_executor_node(
+            {
+                "messages": [AIMessage(content="", tool_calls=[tool_call])],
+                "routing_verdict_cache": safety_out["routing_verdict_cache"],
+            }
+        )
+        guard_out = dict(cmd.update or {})
+        assert executed == 1
+        assert validate_calls == 0
+        assert guard_out["governance_status"] == "ALLOWED"
+        assert guard_out["governance_envelope"]["verdict"] == "ALLOW"
+        assert guard_out["routing_verdict_cache"] is None
+    finally:
+        await client.close()
+        GatewayClient._instance = None
 
 
 @pytest.mark.asyncio
@@ -389,6 +460,9 @@ async def test_narrow_and_require_approval_never_populate_or_reuse_routing_cache
     monkeypatch, verdict: str
 ) -> None:
     """NARROW and REQUIRE_APPROVAL must never reuse a cached verdict."""
+    from cage_client import GovernanceDecision as SdkDecision
+    from cage_client import PreviewResult
+
     _install_dry_run(monkeypatch, verdict)
     structured_plan = _plan(_TRADE_STEP)
 
@@ -399,16 +473,26 @@ async def test_narrow_and_require_approval_never_populate_or_reuse_routing_cache
 
     validate_calls = 0
 
-    class _RecordingClient:
-        async def validate_action(
-            self, *, action: str, params: dict[str, Any]
-        ) -> dict[str, Any]:
+    class _RecordingSdk:
+        async def preview(self, **kwargs: Any) -> PreviewResult:
             nonlocal validate_calls
             validate_calls += 1
-            return {
-                "verdict": getattr(GovernanceDecision, verdict),
-                "deferred_id": "d-1" if verdict == "REQUIRE_APPROVAL" else None,
-            }
+            if verdict == "NARROW":
+                return PreviewResult(
+                    decision=SdkDecision.NARROWED,
+                    gateway_verdict="NARROW",
+                    narrowed_params={"amount": 100.0},
+                )
+            return PreviewResult(
+                decision=SdkDecision.DEFERRED,
+                gateway_verdict="REQUIRE_APPROVAL",
+                deferred_id="d-1",
+                requires_approval=True,
+            )
+
+    class _RecordingClient:
+        async def sdk_client(self) -> _RecordingSdk:
+            return _RecordingSdk()
 
     monkeypatch.setattr(safety_mod, "GatewayClient", _RecordingClient)
 

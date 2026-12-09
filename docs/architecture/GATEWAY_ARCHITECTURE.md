@@ -35,7 +35,7 @@ Both model pools are deployed on a dedicated GPU node pool (NVIDIA L4, `gpu-l4` 
 
 | Layer | Path | Role & Invariants |
 |---|---|---|
-| **Layer 1: Kernel** | `src/gateway/` | **STERA Admissibility Engine**, core governance dispatch loop, composition root (`governor/assembly.py`, `governor/bootstrap.py`), consensus engine, CBF engine, evidence accumulator, routing, audit rails. **Strictly domain-agnostic and vendor-neutral.** Must NEVER import from Layer 2, Layer 3, or Layer 4. |
+| **Layer 1: Kernel** | `src/gateway/` | **STERA Admissibility Engine**, core governance dispatch loop, composition root (`src/gateway/governance/governor/assembly.py`, `src/gateway/governance/governor/bootstrap.py`), consensus engine, CBF engine, evidence accumulator, routing, audit rails. **Strictly domain-agnostic and vendor-neutral.** Must NEVER import from Layer 2, Layer 3, or Layer 4. |
 | **Layer 2: Domain Plugins** | `src/cage_{domain}/` | Domain-specific tiers (`ReadOnlyTier` / `MutatingTier`, ADR-009), domain action registries, ontologies, policies, and causal graphs. Handed to the kernel as data via `CagePlugin.contribute() -> PluginContribution` and fixed at startup by `assemble_governor()`. |
 | **Layer 3: Integrations & Rails** | `src/integrations/`, `src/compliance_bridge/` | External vendor normative/attestation adapters, cloud KMS providers (`src/integrations/{gcp,aws,azure}/kms_provider.py`), durable sinks (GCS, S3), NeMo Guardrails, Langfuse telemetry. Communicates via canonical dataclasses. |
 | **Layer 4: Reference Applications** | Application layer | End-user applications, domain agent graphs, and client interfaces. Consumes the Gateway over standard HTTP/FastMCP or gRPC protocols. |
@@ -193,7 +193,7 @@ The Gateway implements an end-to-end telemetry architecture:
 - **Direct Langfuse OTLP Export**: Emits GenAI spans directly to Langfuse via OTLP (`http://langfuse-web:3000/api/public/otel/v1/traces`) using OpenTelemetry GenAI Semantic Conventions (v1.36.0+). The legacy OTel Collector sidecar was deprecated 2026-05-31.
 - **Distributed W3C MCP Tracing**: Bridges the stateless FastMCP Streamable HTTP (`/mcp/`) transport boundary by propagating W3C `traceparent` context in MCP tool call metadata (`_otel_carrier`), producing unified distributed trace trees.
 - **Scanner-Noise Filtering**: The `server_request_hook` drops non-GET/POST probe methods and vulnerability scanner paths before trace allocation.
-- **AgentSight Kernel Observability**: Backed by an eBPF DaemonSet intercepting OpenSSL network boundaries and kernel syscalls (`execve`, `openat`, `connect`), linked to application traces via the `X-Trace-Id` header.
+- **Gateway Telemetry (Promoted Beyond Retired AgentSight Stack)**: Both the static `agentsight-daemon` eBPF DaemonSet and the `896f7594:src/agentsight-ui/` frontend were retired (`POAM-021`, `POAM-2026-193`); cluster runtime observability comes from Gateway OTLP spans (`cage_gateway_otlp_span_export_failures_total` alerting) and GKE Managed Prometheus scraping (`PodMonitoring/gateway-metrics`), alongside `GovernanceEventBus` SSE streams on Compliance Bridge.
 
 ---
 
@@ -270,44 +270,32 @@ The single choke point for tool-level governance validation. Mounted under `/gov
 }
 ```
 
-**Response — `ALLOW` (HTTP 200):**
-```json
-{
-  "verdict": "ALLOW",
-  "violations": [],
-  "seal": "1773763200.system_action_name.4f9a8b...",
-  "consequence_token": "eyJhbGciOiJSUzI1NiIs...",
-  "latency_ms": 11.2
-}
-```
+**Response — Signed `GovernanceEnvelope` (HTTP 200 for `ALLOW`, `NARROW`, `REQUIRE_APPROVAL`, `DEFER`; HTTP 403 for `DENIED`):**
 
-**Response — `DENY` (HTTP 403):**
-```json
-{
-  "verdict": "DENY",
-  "violations": ["CBF: barrier condition violated for action 'system_action_name'"],
-  "seal": "",
-  "latency_ms": 4.1
-}
-```
+Every verdict from `POST /governance/validate-action` is wrapped in a signed `GovernanceEnvelope` (`envelope_version: "3.0"`, RFC 8785 JCS + `ES256`/`EdDSA` signature resolved out-of-band by `kid`, `subject.action_hash` binding, and `expires_at` freshness). `subject.action_hash` is the request binding over the submitted `params`, which the client recomputes; HTTP `200` envelopes also carry `subject.evaluated_action_hash`, an audit binding over the server-bound params the stages evaluated, which the client cannot recompute (both from [`envelope_action_hash()`](../../src/gateway/governance/governance_envelope.py)). On `DENIED`, the HTTP status is `403` and `payload` carries the `refusal_receipt` (whose `params_hash` binds the evaluated params) and `proof_hash`:
 
-**Response — `REQUIRE_APPROVAL` (HTTP 202):**
 ```json
 {
-  "verdict": "REQUIRE_APPROVAL",
-  "thread_id": "hitl-thread-a83f9b20",
-  "reason": "Consensus escalation: heterogeneous critics disagreed"
+  "envelope_version": "3.0",
+  "envelope_type": "cage_governance_decision",
+  "envelope_id": "cage-...",
+  "issued_at": "2026-11-19T00:00:00Z",
+  "expires_at": "2026-11-19T00:05:00Z",
+  "issuer": {"gateway_id": "cage-gateway", "policy_version_id": "a1b2c3d4e5f6a7b8"},
+  "subject": {"action": "system_action_name", "action_hash": "sha256:..."},
+  "governance_context": {"profile": "DRY_RUN", "tiers_passed": []},
+  "payload": {
+    "schema_version": "2.0.0",
+    "verdict": "DENIED",
+    "violations": ["CBF: barrier condition violated for action 'system_action_name'"],
+    "refusal_receipt": {"type": "GOVERNANCE_REFUSAL_RECEIPT", "proof_hash": "..."},
+    "proof_hash": "..."
+  },
+  "external_attestations": [],
+  "signature": {"algorithm": "ES256", "kid": "gateway-key-1", "value": "..."}
 }
 ```
-
-**Response — `DEFER` (HTTP 202):**
-```json
-{
-  "decision": "DEFER",
-  "defer_token": "def-tok-c91823ab",
-  "classification_reason": "Confidence-starved context (score: 0.81, required: 0.95)"
-}
-```
+> Non-policy middleware rejections (`WorkloadIdentityMiddleware` untrusted `l5d-client-id`, or pre-pipeline prompt-injection blocks) return HTTP `403` `{"detail": "..."}` / `{"error": ...}` rather than a `GovernanceEnvelope`. `cage-client` `v0.4.0` fails closed on any un-enveloped or unsigned `403` on `/governance/validate-action`.
 
 ### 4.2 Supporting Governance Primitives
 
@@ -398,10 +386,9 @@ Agent identity is a **transport-layer fact**, not an application-layer claim. Th
 
 **NeMo Guardrails is a content layer, not part of the admissibility decision.** The STERA pipeline (§2.2) decides whether an *action* may bind; NeMo rails ([`src/integrations/nemo/manager.py`](../../src/integrations/nemo/manager.py)) decide what *text* may pass. `verify_input()` screens prompts, `verify_and_mask_output()` screens and PII-masks model output and tool-call arguments, and the STPA compiler emits Colang flows for UCAs that target `nemo` ([`docs/security/STPA_ANALYSIS.md`](../security/STPA_ANALYSIS.md) §3). The rails are LLM-backed and fail closed, but a rail verdict never authorizes an action: a tool call that passes NeMo still needs a routing seal from the governor (§5.3). In the advisor graph the input and output rails also run as defense-in-depth LangGraph nodes through the kernel `langgraph_harness`.
 
-**Streaming responses are fully buffered (decision D5).** Emitted tokens cannot be recalled, so output filtering has to see the whole response before the client sees any of it. For `stream=True`, [`inference_proxy.py`](../../src/gateway/server/inference_proxy.py) collects every upstream SSE chunk from `_stream_vllm()`, reassembles the `delta.content` text and runs `verify_and_mask_output()` on it (this closed GHSA-hfqj-24cj-693g, where streamed output bypassed the output rail). Then:
+**Responses leave through an allowlist, not a denylist.** The proxy never forwards an upstream completion as received. [`completion_egress.py`](../../src/gateway/server/completion_egress.py) builds the returned body from an explicit allowlist of top-level, choice and message fields. Text fields (`content`, `refusal`, `reasoning_content`, `reasoning`, and the names and arguments of tool calls and legacy `function_call`) are masked; identifiers (`id`, `model`, tool-call ids) get the deterministic `scrub_pii()` pass; token counts are type-checked; every other key is dropped. `logprobs`, `audio` and `annotations` are dropped because masking them cannot be made sound, and the module docstring records the rationale for each contested field. A field an upstream server adds later is therefore withheld until someone reviews it, instead of being returned unmasked. The `INFERENCE_PROXY_PII_SCRUB_PASS` (`A.9.2`) record describes the body actually returned: `pii_redacted` says whether masking changed a returned value, and `output_fields_dropped` counts the distinct non-null upstream fields that were withheld.
 
-- **Unchanged by the rail:** the collected chunks are replayed as `text/event-stream`. The client receives a valid SSE stream, but only after generation has finished.
-- **Changed by the rail:** the proxy returns a single non-streaming `chat.completion` JSON body with the masked content and zeroed `usage`. A client that requested SSE must accept a JSON response.
+**Streaming responses are fully buffered (decision D5).** Emitted tokens cannot be recalled, so output filtering has to see the whole response before the client sees any of it. For `stream=True`, [`inference_proxy.py`](../../src/gateway/server/inference_proxy.py) collects every upstream SSE chunk from `_stream_vllm()`, parses each `data:` payload, accumulates the allowlisted delta fields per choice and sanitizes the assembled completion exactly as a non-streaming one (this closed GHSA-hfqj-24cj-693g, where streamed output bypassed the output rail). It then always answers with newly serialized `chat.completion.chunk` frames from [`encode_sse_frames()`](../../src/gateway/server/completion_egress.py): one frame with each choice's whole delta, one with each `finish_reason` and the `usage`, then `[DONE]`. Upstream bytes are never replayed, even when nothing needed masking. A `data:` payload that is not a JSON object fails the request closed with HTTP `502` (`upstream_protocol_error`) before any `PASS` evidence is written.
 
 The cost is latency: client-perceived time to first token equals full generation time. A windowed sanitizer that releases text once a sliding window has cleared the rail (WS-I) is parked; until it lands, the buffer is the honest statement of the trade-off.
 
@@ -415,7 +402,7 @@ The following governance modules ([`src/gateway/governance/`](../../src/gateway/
 |---|---|---|---|
 | [`confabulation_scorer.py`](../../src/gateway/governance/confabulation_scorer.py) | §2.1 Confabulation | Emits Langfuse confabulation-risk scores (`risk = 1.0 - confidence`); blocks when confidence falls below minimum. | Active |
 | [`prompt_injection_detector.py`](../../src/gateway/governance/prompt_injection_detector.py) | §2.3 Prompt Injection | 14 structural regex patterns detecting ChatML injection, jailbreaks, and persona overrides; fails fast on first match. | Active |
-| [`provenance_chain.py`](../../src/gateway/governance/provenance_chain.py) | §2.7 Information Integrity | Cryptographic SHA-256 hash chain with RFC 8785 JCS canonicalization tracking every governance decision to immutable storage. | Active |
+| [`provenance_chain.py`](../../src/gateway/governance/provenance_chain.py) | §2.7 Information Integrity | SHA-256 hash-chain library with RFC 8785 JCS canonicalization. Nothing calls it: no governance decision is chained, signed or written to storage by it. | **Unwired** (no production caller, `POAM-2026-246`) |
 | [`text_filter.py`](../../src/gateway/governance/text_filter.py) | §2.6 CBRN Content | Stateless $O(n)$ Aho-Corasick keyword scanner for hazardous concepts and prompt abuse strings. | Active |
 | [`pii_sanitizer.py`](../../src/gateway/governance/pii_sanitizer.py) | §2.2 Data Privacy | Pre-ledger PII redaction applying 8 compiled regex patterns (SSN, credit cards, IBAN, API keys, JWS/JWT tokens) before ledgering. | Active |
 
@@ -445,7 +432,7 @@ run_pipeline()  (sequential)
       ▼ (parallel / adjacent utilities — not sequential pipeline tiers)
 [confabulation_scorer.py] ← Langfuse confabulation-risk score payload builder
 [pii_sanitizer.py]        ← Pre-ledger PII redaction inside uca_logger.py before WORM write
-[provenance_chain.py]     ← SHA-256 hash chain record per governance node
+[provenance_chain.py]     ← NOT CALLED: unwired library, no record per node (POAM-2026-246)
       │
       ▼
 UCA Logger → Immutable WORM Storage
@@ -478,7 +465,7 @@ The **Forward-Looking Trajectory Reachability Analyzer (FTRA, `CTRL_FTRA_001`)**
 
 ### 7.3 Prometheus Operational & Safety Metrics
 
-While **Langfuse** serves as the regional operational LLM trace store, **Prometheus** (scraped on GKE by Google Cloud Managed Service for Prometheus via `PodMonitoring/gateway-metrics` reconciled from Terraform state by [`infra/modules/gateway/metrics-monitors/templates/monitors.yaml`](../../infra/modules/gateway/metrics-monitors/templates/monitors.yaml) — with optional `ServiceMonitor/stera-gateway-monitor` when `enable_service_monitor = true` — verified statically by [`compliance/lula/lula-validation-metrics.yaml`](../../compliance/lula/lula-validation-metrics.yaml) and monitored for scrape/series arrival, sustained near-100% refusal outages, and zero permitted throughput by `google_monitoring_alert_policy.prometheus_metrics_scrape_liveness`, `google_monitoring_alert_policy.gateway_sustained_refusal_ratio`, and `google_monitoring_alert_policy.gateway_zero_permitted_requests` in [`infra/targets/gcp-gke/metrics_alerting.tf`](../../infra/targets/gcp-gke/metrics_alerting.tf); **Note (`2026-11-16`, `POAM-2026-230`, `POAM-2026-231`):** those policies evaluate but notify no one because no committed profile gives them a notification channel, and the canary that feeds `gateway_zero_permitted_requests` cannot boot on enforcing deployments and biases both `#746` metrics toward healthy when admitted) collects operational, safety-gate, and evidence-pipeline telemetry. In `_gateway_lifespan` ([`hybrid_server.py`](../../src/gateway/server/hybrid_server.py)), [`start_metrics_http_server()`](../../src/gateway/observability/loop_monitor.py) starts a dedicated threaded Prometheus WSGI listener on `CAGE_METRICS_PORT` (default `9090`, traversing Linkerd's inbound proxy under `Server/gateway-metrics` in [`servers-and-authz.yaml`](../../infra/targets/gcp-gke/charts/workload-mesh-policy/templates/servers-and-authz.yaml) scoped to `Exact GET /metrics` from `workload-probe-network`, with no `skip-inbound-ports` bypass, and failing closed with `RuntimeError` under enforcing postures if `prometheus_client` is absent or port binding fails) so `/metrics` remains scrapeable even when the asyncio event loop is blocked; the in-band `/metrics` route on port `8080` is no longer in `OPEN_EXACT_PATHS` ([`workload_identity.py`](../../src/gateway/server/workload_identity.py)) and requires verified mesh workload identity. Outside enforcing postures, collectors in `src/gateway/` and `src/integrations/` treat `prometheus_client` as optional and degrade to no-ops when it is not installed:
+While **Langfuse** serves as the regional operational LLM trace store, **Prometheus** (scraped on GKE by Google Cloud Managed Service for Prometheus via `PodMonitoring/gateway-metrics` reconciled from Terraform state by [`infra/modules/gateway/metrics-monitors/templates/monitors.yaml`](../../infra/modules/gateway/metrics-monitors/templates/monitors.yaml) — with optional `ServiceMonitor/stera-gateway-monitor` when `enable_service_monitor = true` — verified statically by [`compliance/lula/lula-validation-metrics.yaml`](../../compliance/lula/lula-validation-metrics.yaml) and monitored for scrape/series arrival, sustained near-100% refusal outages, and zero permitted throughput by `google_monitoring_alert_policy.prometheus_metrics_scrape_liveness`, `google_monitoring_alert_policy.gateway_sustained_refusal_ratio`, and `google_monitoring_alert_policy.gateway_zero_permitted_requests` in [`infra/targets/gcp-gke/metrics_alerting.tf`](../../infra/targets/gcp-gke/metrics_alerting.tf); **Note (`POAM-2026-230`, `POAM-2026-231`):** enforcing postures require verified `alert_notification_channels` and deliver to GCP Cloud Pub/Sub as CAGE's reference-architecture terminal sink with adopter-operated human fan-out (`POAM-2026-230`), while the canary feeding `gateway_zero_permitted_requests` still carries the boot, `DEFER`-counting, and mutating-path coverage defects in `POAM-2026-231`) collects operational, safety-gate, and evidence-pipeline telemetry. In `_gateway_lifespan` ([`hybrid_server.py`](../../src/gateway/server/hybrid_server.py)), [`start_metrics_http_server()`](../../src/gateway/observability/loop_monitor.py) starts a dedicated threaded Prometheus WSGI listener on `CAGE_METRICS_PORT` (default `9090`, traversing Linkerd's inbound proxy under `Server/gateway-metrics` in [`servers-and-authz.yaml`](../../infra/targets/gcp-gke/charts/workload-mesh-policy/templates/servers-and-authz.yaml) scoped to `Exact GET /metrics` from `workload-probe-network`, with no `skip-inbound-ports` bypass, and failing closed with `RuntimeError` under enforcing postures if `prometheus_client` is absent or port binding fails) so `/metrics` remains scrapeable even when the asyncio event loop is blocked; the in-band `/metrics` route on port `8080` is no longer in `OPEN_EXACT_PATHS` ([`workload_identity.py`](../../src/gateway/server/workload_identity.py)) and requires verified mesh workload identity. Outside enforcing postures, collectors in `src/gateway/` and `src/integrations/` treat `prometheus_client` as optional and degrade to no-ops when it is not installed:
 
 | Subsystem & Source | Metric Name(s) | Purpose |
 |---|---|---|
@@ -509,7 +496,7 @@ Downstream evidence custody and cold-store verification metrics are documented i
 
 - **US_FED** (`CAGE_DEPLOYMENT_REGION=US_FED`):
   - **SR 26-2**: Agentic AI model risk management; 4-hour HITL SLA; MRM scope for CBF and DoWhy.
-  - **NIST AI 600-1**: Confabulation scoring, HITL escalation, prompt injection defense, provenance chaining, CBRN filtering.
+  - **NIST AI 600-1**: Confabulation scoring, HITL escalation, prompt injection defense, CBRN filtering (the provenance-chain library is unwired, `POAM-2026-246`).
   - **NIST SP 800-53 Rev 5 HIGH**: FedRAMP readiness controls.
   - **NIST AI RMF (SP 800-37)**: Continuous world-model validation.
 - **EU_ECB** (`CAGE_DEPLOYMENT_REGION=EU_ECB`):

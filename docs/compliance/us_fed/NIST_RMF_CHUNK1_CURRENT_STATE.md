@@ -5,7 +5,7 @@
 > **Legal Status:** This RMF analysis represents an architectural reference (AssuranceStatus: ILLUSTRATIVE_REFERENCE). See [../ASSURANCE_STATUS_GUIDE.md](../ASSURANCE_STATUS_GUIDE.md) for the canonical 4-stage lifecycle and legal boundaries. CAGE demonstrates control implementation patterns for adopters to customize; no FedRAMP ATO is claimed or implied.
 
 **Document version:** 0.1.0
-**Date:** 2026-06-03
+**Date:** 2026-06-03 *(historical point-in-time inventory; snapshot paths annotated `2026-11-29` under `POAM-2026-260`)*
 **Scope:** Read-only inventory of existing codebase capabilities across five governance dimensions.
 **Purpose:** Input for subsequent NIST RMF gap-analysis chunks (Chunks 2–5).
 **Constraint:** No NIST RMF gaps are identified here; gap analysis is deferred to Chunk 2.
@@ -71,15 +71,15 @@ The gateway implements a **multi-tier, neuro-symbolic governance pipeline** that
 | `ControlBarrierFunction`            | [`src/gateway/governance/safety/cbf_engine.py`](../../../src/gateway/governance/safety/cbf_engine.py) (**v3.0.1:** `safety.py` removed) | Redis-backed CBF with WATCH/MULTI/EXEC                                |
 | `ac_keyword_scan`                   | [`src/gateway/governance/text_filter.py`](../../../src/gateway/governance/text_filter.py) (**v3.0.1:** `safety.py` removed) | Aho-Corasick Tier-1 prompt-injection scan                             |
 | `SymbolicGovernor`                  | `src/gateway/governance/governor/governor.py`  | Orchestrates all 5 governance tiers                                   |
-| `GeneratedSTPAValidator`            | [`src/gateway/governance/generated_stpa_validator.py`](../../../src/gateway/governance/generated_stpa_validator.py) (**v3.0.1:** `stpa_validator.py` removed) | Deterministic STPA UCA constraint checks                              |
+| `GeneratedSTPAValidator`            | `2d4aea66^:src/gateway/governance/generated_stpa_validator.py` *(retired `#293`; STPA rules compiled per domain plugin at `HEAD`)* | Deterministic STPA UCA constraint checks                              |
 | `TradingKnowledgeGraph`             | `src/gateway/governance/ontology.py`                    | UCA/constraint ontology (6 UCAs, 3 constraints)                       |
 | `stamp_iso_control`                 | `src/gateway/governance/iso_control.py`              | ISO 42001 OTel evidence stamping                                      |
 | `ConsensusEngine`                   | `src/gateway/governance/consensus/engine.py`                  | Multi-agent LLM critic consensus                                      |
 | `SafetyFilter`, `ConsensusProvider` | `src/gateway/governance/contracts.py`                  | Protocol interfaces                                                   |
-| NeMo actions                        | [`src/gateway/governance/nemo/actions.py`](../../../config/rails/actions.py)               | 5 Colang-callable safety action functions                             |
-| `create_nemo_manager`               | `src/gateway/governance/nemo/manager.py`            | NeMo Guardrails factory with vLLM + Presidio                          |
-| `validate_with_nemo`                | `src/gateway/governance/nemo/manager.py`           | Structural rail intervention detection                                |
-| `NeMoService`                       | `src/gateway/governance/nemo/server.py`              | gRPC server for NeMo sidecar                                          |
+| NeMo actions                        | [`src/gateway/governance/nemo/actions.py`](../../../config/rails/actions.py) *(moved to `src/integrations/nemo/actions.py`)* | 5 Colang-callable safety action functions                             |
+| `create_nemo_manager`               | `src/integrations/nemo/manager.py` *(moved from `1becb703^:src/gateway/governance/nemo/manager.py`)* | NeMo Guardrails factory with vLLM + Presidio                          |
+| `validate_with_nemo`                | `src/integrations/nemo/manager.py`           | Structural rail intervention detection                                |
+| `NeMoService`                       | `src/integrations/nemo/server.py` *(moved from `1becb703^:src/gateway/governance/nemo/server.py`)* | gRPC server for NeMo sidecar                                          |
 | `enforce_governance`                | `src/gateway/server/governance_middleware.py` | Full symbolic governor pipeline invocation                            |
 | `enforce_routing_seal`              | `src/gateway/server/governance_middleware.py`  | HMAC seal enforcement                                                 |
 | `OPAClient`                         | `src/gateway/core/policy.py`                                    | Async OPA client with circuit breaker                                 |
@@ -139,7 +139,7 @@ The **compliance bridge** (`src/compliance_bridge/`) is a standalone FastAPI mic
 
 All Lula manifests include a cold-start grace period rule (< 6 hours post-deployment) that relaxes sample-size requirements while maintaining safety-rate thresholds.
 
-**Existing governance documentation**: `compliance/cross-region/GOVERNANCE_CROSSWALK.md`, `compliance/universal/ISO_42001_COMPLIANCE.md`, `docs/security/STPA_ANALYSIS.md`, and `docs/governance/NEURO_SYMBOLIC_GOVERNANCE.md` provide architectural rationale and crosswalk tables.
+**Existing governance documentation**: `docs/compliance/cross-region/GOVERNANCE_CROSSWALK.md`, `docs/compliance/universal/ISO_42001_COMPLIANCE.md`, `docs/security/STPA_ANALYSIS.md`, and `docs/governance/NEURO_SYMBOLIC_GOVERNANCE.md` provide architectural rationale and crosswalk tables.
 
 ### 2.2 Key Artifacts
 
@@ -178,12 +178,12 @@ All Lula manifests include a cold-start grace period rule (< 6 hours post-deploy
 
 **Linkerd mTLS + Cilium L7 egress lockdown** (v2.0.0, POAM-007 closed 2026-05-17): `de5534ac:deployment/k8s/linkerd-mtls-policy.yaml` enforces SPIFFE/SVID identity for Gateway→OPA and Gateway→NeMo paths. `de5534ac:deployment/k8s/cilium/egress-lockdown.yaml` enforces FQDN allowlist for all egress traffic, preventing lateral movement.
 
-**Terraform IAM** (`deployment/terraform/iam.tf`): GCP Workload Identity Federation for two service accounts:
+**Terraform IAM** (`infra/targets/gcp-gke/iam.tf`): GCP Workload Identity Federation for two service accounts:
 
 - `financial-advisor-sa`: bound to `governance-stack/financial-advisor-sa` Kubernetes service account
 - `agentsight-ui-sa`: bound to `governance-stack/agentsight-ui` Kubernetes service account
 
-**GCP NAT** (`deployment/terraform/networking.tf`): Cloud NAT gateway with error logging, providing private egress for GKE nodes without public IP addresses.
+**GCP NAT** (`infra/modules/gcp_gke_cluster/networking.tf`): Cloud NAT gateway with error logging, providing private egress for GKE nodes without public IP addresses.
 
 **OPA configuration** (`deployment/opa_config.yaml`): OPA configured with:
 
@@ -206,9 +206,9 @@ All Lula manifests include a cold-start grace period rule (< 6 hours post-deploy
 
 **OPA Rego policies** (active): Three policy packages in use:
 
-- `system.authz` (`deployment/system_authz.rego`): Identity-based allow, trade confidence floor 0.95 in every region (the stricter `EU_ECB` / `APAC_MAS` floors are enforced by the finance `trade_confidence` tier, not by Rego)
+- `system.authz` (`49c0d09a^:deployment/system_authz.rego`, retired `#694`): Identity-based allow, trade confidence floor 0.95 in every region (the stricter `EU_ECB` / `APAC_MAS` floors are enforced by the finance `trade_confidence` tier, not by Rego)
 - `trade.governance` (`src/cage_finance/opa/trade_governance.rego`): RBAC-based limits (junior ≤ $5k/$10k, senior ≤ $500k/$1M), risk-profile rules, prompt-injection detection
-- `finance.generated` (`src/governed_financial_advisor/governance/policy/generated_rules.rego`): Auto-generated from transpiler — DENY slippage (MARKET order > 1% daily volume) and drawdown (BUY with drawdown > 4.5%). **Note:** This file has been purged from the active repository; the consolidated canonical policy is `trade_governance.rego`.
+- `finance.generated` (historical transpiler output `generated_rules.rego`, never retained in active repo; superseded by [`trade_governance.rego`](../../../src/cage_finance/opa/trade_governance.rego))
 
 Two deprecated stub packages exist for historical tracking: `finance` and `financial.trade`.
 
@@ -217,12 +217,12 @@ Two deprecated stub packages exist for historical tracking: `finance` and `finan
 | Artifact                  | Location                                                                                                                                           | Role                                         |
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
 | NetworkPolicy (9 objects) | `de5534ac:deployment/k8s/network-policy.yaml`                                                                         | Default-deny namespace isolation             |
-| GCP Service Accounts      | [`deployment/terraform/iam.tf`](../../../infra/targets/gcp-gke/iam.tf)                                                                                       | Workload Identity for 2 SAs                  |
-| Cloud NAT                 | [`deployment/terraform/networking.tf`](../../../infra/modules/gcp_gke_cluster/networking.tf)                                                                         | Private egress for GKE nodes                 |
+| GCP Service Accounts      | [`infra/targets/gcp-gke/iam.tf`](../../../infra/targets/gcp-gke/iam.tf)                                                                                       | Workload Identity for 2 SAs                  |
+| Cloud NAT                 | [`infra/modules/gcp_gke_cluster/networking.tf`](../../../infra/modules/gcp_gke_cluster/networking.tf)                                                                         | Private egress for GKE nodes                 |
 | OPA config                | [`deployment/opa_config.yaml`](../../../deployment/opa_config.yaml)                                                                                         | Decision logs, cache, ISO labels             |
-| `system.authz`            | [`deployment/system_authz.rego`](../../../deployment/system_authz.rego)                                                                                     | Identity + confidence enforcement            |
+| `system.authz`            | `49c0d09a^:deployment/system_authz.rego` *(retired `#694`)*                                                                                     | Identity + confidence enforcement            |
 | `trade.governance`        | [`src/cage_finance/opa/trade_governance.rego`](../../../src/cage_finance/opa/trade_governance.rego) | RBAC, fiscal limits, risk profiles (canonical policy) |
-| ~~`finance.generated`~~   | ~~`src/governed_financial_advisor/governance/policy/generated_rules.rego`~~ (purged)                                                               | Transpiler-generated rules — removed; consolidated into `trade_governance.rego` |
+| ~~`finance.generated`~~   | ~~`generated_rules.rego`~~ *(never retained; consolidated into `trade_governance.rego`)*                                                               | Transpiler-generated rules — removed; consolidated into `trade_governance.rego` |
 | `THRESHOLDS` singleton    | `config/governance_thresholds.json` + `src/gateway/governance/schemas/thresholds.py`                                                               | Single source for all security thresholds    |
 | `CircuitBreaker`          | `src/gateway/core/policy.py`                                                                                      | OPA fail-fast with 3000 ms hard limit        |
 
@@ -238,7 +238,7 @@ Two deprecated stub packages exist for historical tracking: `finance` and `finan
 
 **OTel export pipeline (v2.0.0):** The standalone OTel Collector (`opentelemetry-collector-contrib`) has been **deprecated 2026-05-31**. Services now export OTLP traces directly to Langfuse's integrated OTLP ingestion endpoint at `http://langfuse-web:3000/api/public/otel/v1/traces`. W3C `traceparent` propagation is preserved end-to-end.
 
-**AgentSight UI** (`src/agentsight-ui/`): Static React/Vite frontend (`KernelDashboard.tsx`) displaying governance events from the compliance-bridge SSE event bus. **Update 2026-11-05 (`POAM-021` reopened, `POAM-2026-193`):** the eBPF collector (`deployment/agentsight/agentsight-config.yaml` for Compose; `de5534ac:deployment/k8s/agentsight-daemon.yaml` for Kubernetes) is **not in force** — `agentsight-daemon.yaml` is outside Terraform state, has been refused by Binary Authorization on staging since 2026-09-06 (Cloud Audit Logs), and has no producer to `/v1/infra/events`.
+**AgentSight UI** (`896f7594:src/agentsight-ui/`, retired under `POAM-2026-193`): Historical dormant React/Vite frontend (`KernelDashboard.tsx`) built to display governance events from the compliance-bridge SSE event bus. **Update 2026-11-05 / 2026-12-03 (`POAM-021` reopened, `POAM-2026-193` retired):** the eBPF collector (`896f7594:deployment/agentsight/agentsight-config.yaml` for Compose; `de5534ac:deployment/k8s/agentsight-daemon.yaml` for Kubernetes) was **not in force** and all AgentSight UI, Compose, and Terraform bindings were retired under `POAM-2026-193`.
 
 **Gateway telemetry** (`src/gateway/infrastructure/telemetry.py`): Factory function `get_tracer(name)` wrapping `opentelemetry.trace.get_tracer`. Gracefully degrades to a no-op stub when `opentelemetry-api` is absent. Used by `cbf.py` and other gateway modules (**v3.0.1:** `safety.py` removed).
 
@@ -274,7 +274,7 @@ Two deprecated stub packages exist for historical tracking: `finance` and `finan
 | `TraceAuditor`                              | `scripts/automated_auditor.py`                                                                                      | Invariant-based continuous span auditor      |
 | `_AUDIT_QUEUE` + `_background_audit_worker` | `src/gateway/governance/consensus/engine.py`                                                                        | Non-blocking consensus audit queue           |
 | `GovernanceEventBus`                        | [`src/compliance_bridge/sse_events.py`](../../../src/compliance_bridge/sse_events.py)                                                                           | Real-time SSE event distribution             |
-| NeMoOTelCallback                            | ``src/governed_financial_advisor/infrastructure/telemetry/nemo_exporter.py`` | NeMo-to-OTel span callback                   |
+| NeMoOTelCallback                            | `f319c108^:src/governed_financial_advisor/infrastructure/telemetry/nemo_exporter.py` *(moved to `src/integrations/nemo/otel_exporter.py`)* | NeMo-to-OTel span callback                   |
 
 ### 4.3 Coverage Assessment: **Strong**
 

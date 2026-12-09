@@ -170,6 +170,7 @@ exit 0
     return bin_dir, log_file
 
 
+@pytest.mark.allow_hermetic_gcloud
 def test_bootstrap_rejects_missing_project(tmp_path: Path) -> None:
     bin_dir, _ = _make_stub_bins(tmp_path)
     env = {
@@ -189,6 +190,7 @@ def test_bootstrap_rejects_missing_project(tmp_path: Path) -> None:
     assert "--project or PROJECT_ID is required" in proc.stderr
 
 
+@pytest.mark.allow_hermetic_gcloud
 def test_bootstrap_rejects_invalid_env(tmp_path: Path) -> None:
     bin_dir, _ = _make_stub_bins(tmp_path)
     env = {
@@ -206,6 +208,7 @@ def test_bootstrap_rejects_invalid_env(tmp_path: Path) -> None:
     assert "--env must be one of: dev, staging, prod" in proc.stderr
 
 
+@pytest.mark.allow_hermetic_gcloud
 def test_bootstrap_enables_all_21_required_apis_and_creates_foundational_resources(
     tmp_path: Path,
 ) -> None:
@@ -289,6 +292,14 @@ def test_bootstrap_enables_all_21_required_apis_and_creates_foundational_resourc
         "--role=roles/networkconnectivity.consumerNetworkAdmin"
     ) in calls
 
+    # POAM-2026-307: Non-prod deployer SA granted Connect Gateway roles for Stage 2 Terraform.
+    for cg_role in ("roles/gkehub.gatewayAdmin", "roles/gkehub.viewer"):
+        assert (
+            "gcloud projects add-iam-policy-binding clean-proj-01 "
+            "--member=serviceAccount:sa-cage-deployer@clean-proj-01.iam.gserviceaccount.com "
+            f"--role={cg_role}"
+        ) in calls
+
     # EF8a: Google-managed service agents materialized before CMEK / sink IAM bindings.
     for svc in (
         "sqladmin.googleapis.com",
@@ -302,6 +313,7 @@ def test_bootstrap_enables_all_21_required_apis_and_creates_foundational_resourc
     assert "gcloud logging settings describe --project=clean-proj-01" in calls
 
 
+@pytest.mark.allow_hermetic_gcloud
 def test_bootstrap_import_state_imports_missing_and_skips_existing(
     tmp_path: Path,
 ) -> None:
@@ -372,6 +384,7 @@ def test_bootstrap_import_state_imports_missing_and_skips_existing(
     assert "signing_key_manifest" not in calls
 
 
+@pytest.mark.allow_hermetic_gcloud
 def test_bootstrap_retries_transient_iam_sa_propagation_failure(
     tmp_path: Path,
 ) -> None:
@@ -414,6 +427,7 @@ exit 0
     assert calls.count("--role=roles/logging.logWriter") == 2
 
 
+@pytest.mark.allow_hermetic_gcloud
 def test_bootstrap_import_state_undeletes_tombstoned_wif_pool_and_provider(
     tmp_path: Path,
 ) -> None:
@@ -494,6 +508,7 @@ def test_gen_tfvars_succeeds_without_kms_governance_key_and_omits_undeclared_var
     assert "kms_governance_key" not in rendered
 
 
+@pytest.mark.allow_hermetic_gcloud
 def test_bootstrap_retries_transient_artifact_registry_api_propagation(
     tmp_path: Path,
 ) -> None:
@@ -604,6 +619,7 @@ def _run_and_assert_default_compute_sa_deprivileged(
         )
 
 
+@pytest.mark.allow_hermetic_gcloud
 def test_bootstrap_deprivileges_default_compute_sa_dangerous_roles(
     tmp_path: Path,
 ) -> None:
@@ -611,6 +627,7 @@ def test_bootstrap_deprivileges_default_compute_sa_dangerous_roles(
     _run_and_assert_default_compute_sa_deprivileged(BOOTSTRAP_SCRIPT, tmp_path)
 
 
+@pytest.mark.allow_hermetic_gcloud
 def test_bootstrap_revokes_only_present_editor_and_storage_admin_bindings(
     tmp_path: Path,
 ) -> None:
@@ -662,6 +679,7 @@ def test_bootstrap_revokes_only_present_editor_and_storage_admin_bindings(
     )
 
 
+@pytest.mark.allow_hermetic_gcloud
 @pytest.mark.parametrize(
     "benign_roles",
     [
@@ -706,6 +724,7 @@ def test_bootstrap_succeeds_cleanly_when_default_compute_sa_holds_no_dangerous_r
     assert "remove-iam-policy-binding" not in calls
 
 
+@pytest.mark.allow_hermetic_gcloud
 @pytest.mark.parametrize(
     ("mutant_id", "target", "replacement"),
     [
@@ -738,4 +757,61 @@ def test_bootstrap_default_compute_sa_planted_mutants_are_killed(
         )
 
 
-# Regression coverage binding: POAM-2026-165, POAM-2026-187, POAM-2026-206
+@pytest.mark.allow_hermetic_gcloud
+def test_bootstrap_enables_connect_gateway_apis_only_in_non_prod(
+    tmp_path: Path,
+) -> None:
+    """POAM-2026-307: non-prod bootstraps enable Fleet/Connect Gateway APIs; prod skips them."""
+    connect_gw_apis = (
+        "gkehub.googleapis.com",
+        "gkeconnect.googleapis.com",
+        "connectgateway.googleapis.com",
+    )
+
+    staging_bin, staging_log = _make_stub_bins(
+        tmp_path / "staging", describe_exists=False
+    )
+    staging_proc = subprocess.run(
+        [
+            "bash",
+            str(BOOTSTRAP_SCRIPT),
+            "--project=staging-cgw-proj",
+            "--env=staging",
+            "--region=us-central1",
+        ],
+        env={**os.environ, "PATH": f"{staging_bin}:{os.environ.get('PATH', '')}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert staging_proc.returncode == 0, staging_proc.stderr
+    staging_calls = staging_log.read_text(encoding="utf-8")
+    for api in connect_gw_apis:
+        assert api in staging_calls
+    assert "services identity create --service=gkehub.googleapis.com" in staging_calls
+
+    prod_bin, prod_log = _make_stub_bins(tmp_path / "prod", describe_exists=False)
+    prod_proc = subprocess.run(
+        [
+            "bash",
+            str(BOOTSTRAP_SCRIPT),
+            "--project=prod-cgw-proj",
+            "--env=prod",
+            "--region=us-central1",
+            "--deployer-sa=sa-cage-deployer@prod-cgw-proj.iam.gserviceaccount.com",
+        ],
+        env={**os.environ, "PATH": f"{prod_bin}:{os.environ.get('PATH', '')}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert prod_proc.returncode == 0, prod_proc.stderr
+    prod_calls = prod_log.read_text(encoding="utf-8")
+    for api in connect_gw_apis:
+        assert api not in prod_calls
+    assert "services identity create --service=gkehub.googleapis.com" not in prod_calls
+    assert "roles/gkehub.gatewayAdmin" not in prod_calls
+    assert "roles/gkehub.viewer" not in prod_calls
+
+
+# Regression coverage binding: POAM-2026-165, POAM-2026-187, POAM-2026-206, POAM-2026-307

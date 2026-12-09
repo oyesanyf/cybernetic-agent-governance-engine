@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11.5, <3.13"
 resolution-markers = [
     "python_full_version >= '3.12'",
@@ -462,25 +462,22 @@ wheels = [
 
 [[package]]
 name = "cage-client"
-version = "0.3.0"
-source = { url = "https://github.com/google/cybernetic-agent-governance-engine/releases/download/client-v0.3.0/cage_client-0.3.0-py3-none-any.whl" }
+version = "0.6.0"
+source = { directory = "packages/cage-client" }
 dependencies = [
     { name = "cryptography" },
     { name = "httpx" },
     { name = "pydantic" },
 ]
-wheels = [
-    { url = "https://github.com/google/cybernetic-agent-governance-engine/releases/download/client-v0.3.0/cage_client-0.3.0-py3-none-any.whl", hash = "sha256:120875f242c59ab57ea14f182304f51eaaad3d381eb06aac533d9d88744281da" },
-]
 
 [package.metadata]
 requires-dist = [
-    { name = "cage-client", extras = ["http2", "langgraph"], marker = "extra == 'all'" },
+    { name = "cage-client", extras = ["langgraph", "http2"], marker = "extra == 'all'" },
     { name = "cryptography", specifier = ">=41.0.0" },
     { name = "h2", marker = "extra == 'http2'", specifier = ">=4.1.0" },
     { name = "httpx", specifier = ">=0.27.0" },
-    { name = "langchain-core", marker = "extra == 'langgraph'", specifier = ">=0.2.0" },
-    { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=0.2.0" },
+    { name = "langchain-core", marker = "extra == 'langgraph'", specifier = ">=1.0.0" },
+    { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=1.0.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
 ]
 provides-extras = ["langgraph", "http2", "all"]
@@ -697,15 +694,6 @@ wheels = [
 ]
 
 [[package]]
-name = "codespell"
-version = "2.4.3"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/80/19/45e941380f69c042b43423513d201e6592346f992394347f5e7174c31407/codespell-2.4.3.tar.gz", hash = "sha256:cbe085e331227b37bb86ef8bddd08dc768c704ee9a07ca869852c093fa2793e2", size = 352773, upload-time = "2026-07-15T11:51:54.159Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/8b/bf/bdb951d34eb169140b546f44be9ec4525d1acefb9eb5572071f5492b19fc/codespell-2.4.3-py3-none-any.whl", hash = "sha256:af2505b335e8573dbd2d384d1c4ef498f4006f4ba2d6fceca01e55b91f52628a", size = 340736, upload-time = "2026-07-15T11:51:52.925Z" },
-]
-
-[[package]]
 name = "colorama"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -910,7 +898,7 @@ wheels = [
 
 [[package]]
 name = "cybernetic-governance-engine"
-version = "4.1.0"
+version = "4.1.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -992,7 +980,6 @@ langfuse = [
     { name = "langfuse" },
 ]
 lint = [
-    { name = "codespell" },
     { name = "mypy" },
     { name = "ruff" },
     { name = "types-pyyaml" },
@@ -1053,9 +1040,8 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.4" },
     { name = "boto3", marker = "extra == 's3'", specifier = ">=1.35.0" },
     { name = "cachetools", specifier = ">=5.5.0" },
-    { name = "cage-client", marker = "extra == 'advisor'", url = "https://github.com/google/cybernetic-agent-governance-engine/releases/download/client-v0.3.0/cage_client-0.3.0-py3-none-any.whl" },
+    { name = "cage-client", marker = "extra == 'advisor'", directory = "packages/cage-client" },
     { name = "clickhouse-connect", marker = "extra == 'clickhouse'", specifier = ">=0.7.0" },
-    { name = "codespell", marker = "extra == 'lint'", specifier = ">=2.2.0" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "cybernetic-governance-engine", extras = ["finance"], marker = "extra == 'advisor'" },
     { name = "cybernetic-governance-engine", extras = ["gcs", "s3", "clickhouse"], marker = "extra == 'compliance'" },
@@ -1123,7 +1109,7 @@ deployment = [{ name = "absl-py", specifier = ">=2.2.1" }]
 dev = [
     { name = "bandit", specifier = ">=1.7.0" },
     { name = "bcrypt", specifier = ">=5.0.0" },
-    { name = "cage-client", url = "https://github.com/google/cybernetic-agent-governance-engine/releases/download/client-v0.3.0/cage_client-0.3.0-py3-none-any.whl" },
+    { name = "cage-client", directory = "packages/cage-client" },
     { name = "fakeredis", extras = ["lua"], specifier = ">=2.35.1" },
     { name = "filelock", specifier = ">=4.2.1" },
     { name = "freezegun", specifier = ">=1.5.0" },
@@ -1146,7 +1132,7 @@ dev = [
     { name = "setuptools", specifier = ">=84.1.0" },
 ]
 test = [
-    { name = "cage-client", url = "https://github.com/google/cybernetic-agent-governance-engine/releases/download/client-v0.3.0/cage_client-0.3.0-py3-none-any.whl" },
+    { name = "cage-client", directory = "packages/cage-client" },
     { name = "fakeredis", extras = ["lua"], specifier = ">=2.35.1" },
     { name = "freezegun", specifier = ">=1.5.0" },
     { name = "pandas", specifier = ">=2.2.0" },
@@ -1401,11 +1387,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.2.4"
+version = "4.3.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d8/28/3893324bcadf8f89b1616637468d766af3f625008c0735bf704fdfa86617/filelock-4.2.4.tar.gz", hash = "sha256:c6d8663535e1650ee430507b4ffbac7b464dd64b7647ea0112a9f406499d163d", size = 652444, upload-time = "2026-10-19T01:57:51.001Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/40/b8/a74f3f881abc18a1c5a79db682eeaef2913703dc9c1b7abb39b880285f5b/filelock-4.3.3.tar.gz", hash = "sha256:91d2427a74e2a5e78a1c94fc348dc8803b5f3f64dc5d6e6bab10bad29278650f", size = 746439, upload-time = "2026-12-04T18:20:48.789Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e0/1b/5e74289a1878e666bb4b65fe5805a04cafcac2aa5f519ef1ead67ef91c56/filelock-4.2.4-py3-none-any.whl", hash = "sha256:301241438c57936ef93f4243a94f2559022268bfcf9b375a9a72eb0f8db8358e", size = 162475, upload-time = "2026-10-19T01:57:49.419Z" },
+    { url = "https://files.pythonhosted.org/packages/89/27/26e0ff3ad56081f0b33527ca308ff7ca75bbb6783013f63ba4f1f6cfa894/filelock-4.3.3-py3-none-any.whl", hash = "sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3", size = 245561, upload-time = "2026-12-04T18:20:47.249Z" },
 ]
 
 [[package]]
@@ -3263,7 +3249,6 @@ dependencies = [
     { name = "lark" },
     { name = "nest-asyncio" },
     { name = "onnxruntime" },
-    { name = "opentelemetry-api" },
     { name = "pandas" },
     { name = "prompt-toolkit" },
     { name = "protobuf" },

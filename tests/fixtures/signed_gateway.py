@@ -34,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
+from cage_client import COMMIT_OUTCOME_SCHEMA
 from cage_client._jcs import canonicalize
 from cage_client.crypto import compute_expected_action_hash
 from cryptography.hazmat.primitives import serialization
@@ -122,27 +123,115 @@ class SignedGatewayStub:
         self.issued.append(signed)
         return signed
 
+    def commit_outcome(
+        self,
+        outcome: Mapping[str, Any],
+        *,
+        tool_name: str,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a JCS-signed ``CommitOutcome`` bound to ``tool_name`` and ``idempotency_key``."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        unsigned: dict[str, Any] = {
+            "schema": outcome.get("schema") or COMMIT_OUTCOME_SCHEMA,
+            "status": outcome.get("status", "EXECUTED"),
+            "message": outcome.get("message", "executed"),
+            "tool_name": outcome.get("tool_name") or tool_name,
+            "issued_at": outcome.get("issued_at") or _rfc3339(now),
+            **{
+                k: v
+                for k, v in outcome.items()
+                if k
+                not in {
+                    "schema",
+                    "status",
+                    "message",
+                    "tool_name",
+                    "issued_at",
+                    "signature",
+                }
+            },
+        }
+        if idempotency_key and "idempotency_key" not in unsigned:
+            unsigned["idempotency_key"] = idempotency_key
+        signature = self._key.sign(canonicalize(unsigned))
+        return {
+            **unsigned,
+            "signature": {
+                "algorithm": "EdDSA",
+                "kid": self.kid,
+                "value": _b64u(signature),
+            },
+        }
+
     def signature_values(self) -> list[str]:
         """The ``signature.value`` of every envelope signed so far, in order."""
         return [str(envelope["signature"]["value"]) for envelope in self.issued]
+
+    @staticmethod
+    def _has_refusal_evidence(body: Mapping[str, Any]) -> bool:
+        raw_receipt = body.get("refusal_receipt")
+        receipt = raw_receipt if isinstance(raw_receipt, Mapping) else {}
+        for candidate in (
+            body.get("proof_hash"),
+            receipt.get("proof_hash"),
+            body.get("audit_id"),
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return True
+        return False
 
     def transport_handler(self, handler: Handler) -> Handler:
         """Wrap a ``MockTransport`` handler with the gateway's signing role.
 
         JWKS requests are answered here and never reach ``handler``. A 200
         answer to ``/governance/validate-action`` whose body is a verdict
-        payload (or a v3.0-shaped body without a signature block) is replaced
-        by a signed envelope bound to the request's ``action`` and ``params``;
-        an ``envelope_id`` in the body is kept. A body that already carries a
-        signature block (a deliberately forged or tampered envelope), any
-        other status, and any other path pass through unchanged.
+        payload (or a v3.0-shaped body without a signature block), and a 403
+        answer carrying an evidenced refusal payload (``verdict`` in
+        ``DENY``/``DENIED`` with a non-blank ``proof_hash``/``audit_id``), are
+        replaced by a signed envelope bound to the request's ``action`` and
+        ``params``; an ``envelope_id`` in the body is kept. A response from
+        ``POST /tools/execute`` containing an unsigned ``outcome`` dict (without
+        a ``signature`` key) has its ``outcome`` signed automatically. A body
+        that already carries a signature block (a deliberately forged or
+        tampered envelope), an un-evidenced or non-JSON 403 (such as a
+        proxy/mesh rejection), any other status, and any other path pass
+        through unchanged.
         """
 
         def signing(request: httpx.Request) -> httpx.Response:
             if request.url.path == JWKS_PATH:
                 return httpx.Response(200, json=self.jwks)
             response = handler(request)
-            if request.url.path != VALIDATE_ACTION_PATH or response.status_code != 200:
+            if request.url.path == "/tools/execute":
+                try:
+                    body = response.json()
+                except ValueError:
+                    return response
+                if (
+                    isinstance(body, dict)
+                    and isinstance(body.get("outcome"), dict)
+                    and "signature" not in body["outcome"]
+                ):
+                    sent = json.loads(request.content)
+                    params = sent.get("params") or {}
+                    idem = params.get("idempotency_key")
+                    signed_body = {
+                        **body,
+                        "outcome": self.commit_outcome(
+                            body["outcome"],
+                            tool_name=str(sent.get("tool_name") or ""),
+                            idempotency_key=str(idem)
+                            if isinstance(idem, str) and idem
+                            else None,
+                        ),
+                    }
+                    return httpx.Response(response.status_code, json=signed_body)
+                return response
+            if request.url.path != VALIDATE_ACTION_PATH or response.status_code not in (
+                200,
+                403,
+            ):
                 return response
             try:
                 body = response.json()
@@ -150,11 +239,24 @@ class SignedGatewayStub:
                 return response
             if not isinstance(body, dict) or isinstance(body.get("signature"), dict):
                 return response
-            payload = body["payload"] if isinstance(body.get("payload"), dict) else body
+            payload = dict(
+                body["payload"] if isinstance(body.get("payload"), dict) else body
+            )
+            if response.status_code == 403:
+                if payload.get("verdict") not in (
+                    "DENY",
+                    "DENIED",
+                ) or not self._has_refusal_evidence(payload):
+                    return response
             envelope_id = body.get("envelope_id")
             sent = json.loads(request.content)
+            if (
+                isinstance(sent.get("correlation_id"), str)
+                and "correlation_id" not in payload
+            ):
+                payload["correlation_id"] = sent["correlation_id"]
             return httpx.Response(
-                200,
+                response.status_code,
                 json=self.envelope(
                     sent["action"],
                     sent["params"],

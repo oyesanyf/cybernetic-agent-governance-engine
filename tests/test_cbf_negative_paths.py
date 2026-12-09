@@ -34,6 +34,11 @@ pytest.importorskip("fakeredis", reason="fakeredis required for CBF tests")
 
 import fakeredis.aioredis  # type: ignore[import]
 
+from tests.fixtures.enforcing_bootstrap import (
+    install_hermetic_enforcing_bootstrap,
+    seed_signed_cash_snapshot,
+)
+
 pytestmark = pytest.mark.local
 
 # ---------------------------------------------------------------------------
@@ -204,8 +209,12 @@ async def test_read_cbf_state_falls_back_when_kms_sig_invalid(make_cbf):
 
 
 @pytest.mark.asyncio
-async def test_read_cbf_state_falls_back_when_kms_verify_raises(make_cbf):
-    """When KMS.verify() raises, falls back to self-reported balance."""
+async def test_read_cbf_state_falls_back_when_kms_verify_raises(
+    make_cbf, monkeypatch: pytest.MonkeyPatch
+):
+    """In dev posture, when KMS.verify() raises, falls back to self-reported balance."""
+    monkeypatch.setenv("CAGE_ENV", "dev")
+    monkeypatch.delenv("CAGE_CBF_STRICT_MODE", raising=False)
     fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     await _seed_balance(fake_redis, _SAFE_BALANCE)
 
@@ -245,6 +254,51 @@ async def test_read_cbf_state_falls_back_when_kms_verify_raises(make_cbf):
         state = await cbf._read_cbf_state_atomic()
 
     assert state["source"] == "self_reported"
+
+
+@pytest.mark.asyncio
+async def test_read_cbf_state_raises_integrity_error_when_kms_verify_raises_in_enforcing(
+    make_cbf, monkeypatch: pytest.MonkeyPatch
+):
+    """In enforcing posture, KMS.verify() failure fails closed with GroundTruthIntegrityError."""
+    from src.gateway.governance.safety.cbf_engine import GroundTruthIntegrityError
+
+    monkeypatch.setenv("CAGE_ENV", "staging")
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    await _seed_balance(fake_redis, _SAFE_BALANCE)
+
+    cbf, _ = make_cbf(gamma=_GAMMA)
+    verified = MagicMock(
+        is_valid=True,
+        signature="some-sig",
+        kms_key_id="reconciler-kid",
+        signing_algorithm="gcp_kms",
+        sequence=0,
+        state_scalar=88_000.0,
+        source="plaid",
+        verified_at=1_700_000_000.0,
+        invariant_id="finance.cash_balance",
+    )
+    mock_signer = MagicMock()
+    mock_signer.verify_decision = MagicMock(
+        side_effect=RuntimeError("KMS network error")
+    )
+    mock_redis_mod = MagicMock()
+    mock_redis_mod.get_raw_client = MagicMock(return_value=fake_redis)
+
+    with (
+        patch("src.gateway.governance.safety.cbf_engine.redis_client", mock_redis_mod),
+        patch(
+            "src.gateway.governance.safety.cbf_engine.asyncio.to_thread",
+            AsyncMock(return_value=verified),
+        ),
+        patch(
+            "src.gateway.governance.reconciliation.trust.get_reconciler_verifier",
+            return_value=mock_signer,
+        ),
+    ):
+        with pytest.raises(GroundTruthIntegrityError, match="KMS verification failed"):
+            await cbf._read_cbf_state_atomic()
 
 
 # ---------------------------------------------------------------------------
@@ -406,8 +460,12 @@ async def test_read_cbf_state_rejects_sequence_regression_and_strict_self_report
 
 
 @pytest.mark.asyncio
-async def test_read_cbf_state_falls_back_when_reconciliation_raises(make_cbf):
-    """When asyncio.to_thread(read_verified_balance) raises, falls back to self-reported."""
+async def test_read_cbf_state_falls_back_when_reconciliation_raises(
+    make_cbf, monkeypatch: pytest.MonkeyPatch
+):
+    """In dev posture, when reconciliation read raises, falls back to self-reported."""
+    monkeypatch.setenv("CAGE_ENV", "dev")
+    monkeypatch.delenv("CAGE_CBF_STRICT_MODE", raising=False)
     fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     await _seed_balance(fake_redis, _SAFE_BALANCE)
 
@@ -430,12 +488,46 @@ async def test_read_cbf_state_falls_back_when_reconciliation_raises(make_cbf):
     assert state["current_cash"] == _SAFE_BALANCE
 
 
+@pytest.mark.asyncio
+@pytest.mark.covers(
+    "src.gateway.governance.safety.cbf_engine:ControlBarrierFunction._read_cbf_state_atomic#Reconciliation read failed:"
+)
+async def test_read_cbf_state_raises_unavailable_when_reconciliation_raises_in_enforcing(
+    make_cbf, monkeypatch: pytest.MonkeyPatch
+):
+    """In enforcing posture, reconciliation read failure fails closed with GroundTruthUnavailableError."""
+    from src.gateway.governance.safety.cbf_engine import GroundTruthUnavailableError
+
+    monkeypatch.setenv("CAGE_ENV", "staging")
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    await _seed_balance(fake_redis, _SAFE_BALANCE)
+
+    cbf, _ = make_cbf(gamma=_GAMMA)
+    mock_redis_mod = MagicMock()
+    mock_redis_mod.get_raw_client = MagicMock(return_value=fake_redis)
+
+    with (
+        patch("src.gateway.governance.safety.cbf_engine.redis_client", mock_redis_mod),
+        patch(
+            "src.gateway.governance.safety.cbf_engine.asyncio.to_thread",
+            AsyncMock(side_effect=ConnectionError("Redis unavailable")),
+        ),
+    ):
+        with pytest.raises(
+            GroundTruthUnavailableError, match="Reconciliation read failed"
+        ):
+            await cbf._read_cbf_state_atomic()
+
+
 # ---------------------------------------------------------------------------
 # _read_cbf_state_atomic — redis_client is None raises RuntimeError
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
+@pytest.mark.covers(
+    "src.gateway.governance.safety.cbf_engine:ControlBarrierFunction._read_cbf_state_atomic#Redis client unavailable."
+)
 async def test_read_cbf_state_raises_when_redis_unavailable(make_cbf):
     """_read_cbf_state_atomic raises RuntimeError when redis_client is None."""
     # Use make_cbf fixture factory
@@ -451,16 +543,36 @@ async def test_read_cbf_state_raises_when_redis_unavailable(make_cbf):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_verify_action_non_trade_action_is_always_safe():
-    """Non-trade actions (cost=0) are always SAFE regardless of balance."""
-    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    await _seed_balance(fake_redis, 100.0)  # very low balance
+async def _setup_reconciled_cbf_server(
+    monkeypatch: pytest.MonkeyPatch, balance: float, *, decode_responses: bool = True
+) -> tuple[fakeredis.aioredis.FakeRedis, Any, Any]:
+    """Provision a shared FakeServer with a signed reconciled snapshot."""
+    server = fakeredis.FakeServer()
+    boot = install_hermetic_enforcing_bootstrap(monkeypatch, redis_server=server)
+    await asyncio.to_thread(seed_signed_cash_snapshot, boot, cash_balance=balance)
+    fake_redis = fakeredis.aioredis.FakeRedis(
+        server=server, decode_responses=decode_responses
+    )
+    await _seed_balance(fake_redis, balance)
+    cbf, mock_redis_module = _make_cbf(fake_redis)
+    monkeypatch.setattr(
+        "src.gateway.governance.safety.cbf_engine.sync_redis_client",
+        boot.sync_redis,
+    )
+    return fake_redis, cbf, mock_redis_module
 
+
+@pytest.mark.asyncio
+async def test_verify_action_non_trade_action_is_always_safe(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Non-trade actions (cost=0) are always SAFE regardless of balance."""
     from dataclasses import replace
 
     from src.cage_finance.invariants import CashBarrier, finance_cost_resolver
     from src.gateway.governance.safety.cbf_engine import ControlBarrierFunction
+
+    fake_redis, _, _ = await _setup_reconciled_cbf_server(monkeypatch, 100.0)
 
     # Create CBF with gamma=0.9 immutably
     invariant = replace(CashBarrier(gamma=0.5), gamma=0.9)
@@ -474,13 +586,7 @@ async def test_verify_action_non_trade_action_is_always_safe():
     mock_redis_mod = MagicMock()
     mock_redis_mod.get_raw_client = MagicMock(return_value=fake_redis)
 
-    with (
-        patch("src.gateway.governance.safety.cbf_engine.redis_client", mock_redis_mod),
-        patch(
-            "src.gateway.governance.safety.cbf_engine.asyncio.to_thread",
-            AsyncMock(return_value=None),  # reconciliation absent
-        ),
-    ):
+    with patch("src.gateway.governance.safety.cbf_engine.redis_client", mock_redis_mod):
         result = await cbf.verify_action("market_analysis", {"symbol": "AAPL"})
 
     assert result == "SAFE"
@@ -536,18 +642,21 @@ async def test_verify_action_drawdown_violation_returns_unsafe():
 
 
 @pytest.mark.asyncio
-async def test_verify_action_trade_at_exact_floor_is_safe():
+async def test_verify_action_trade_at_exact_floor_is_safe(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """A trade that leaves balance exactly at min_cash_balance is SAFE.
 
     With gamma=1.0, required_h_next = (1-1.0)*h_t = 0, so h_next=0 is OK.
     """
-    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    await _seed_balance(fake_redis, _MIN_CASH + 1000.0)  # 1000 above floor
-
     from dataclasses import replace
 
     from src.cage_finance.invariants import CashBarrier, finance_cost_resolver
     from src.gateway.governance.safety.cbf_engine import ControlBarrierFunction
+
+    fake_redis, _, _ = await _setup_reconciled_cbf_server(
+        monkeypatch, _MIN_CASH + 1000.0
+    )
 
     # Create CBF with gamma=1.0 immutably (required_h_next = 0)
     invariant = replace(CashBarrier(gamma=0.5), gamma=1.0)
@@ -562,13 +671,7 @@ async def test_verify_action_trade_at_exact_floor_is_safe():
     mock_redis_mod = MagicMock()
     mock_redis_mod.get_raw_client = MagicMock(return_value=fake_redis)
 
-    with (
-        patch("src.gateway.governance.safety.cbf_engine.redis_client", mock_redis_mod),
-        patch(
-            "src.gateway.governance.safety.cbf_engine.asyncio.to_thread",
-            AsyncMock(return_value=None),
-        ),
-    ):
+    with patch("src.gateway.governance.safety.cbf_engine.redis_client", mock_redis_mod):
         result = await cbf.verify_action("execute_trade", {"amount": 1000.0})
 
     assert result == "SAFE"
@@ -990,28 +1093,24 @@ async def test_atomic_verify_and_commit_raises_when_redis_none(make_cbf):
 
 
 @pytest.mark.asyncio
-async def test_verify_action_never_accumulates_debits(make_cbf):
+async def test_verify_action_never_accumulates_debits(
+    make_cbf, monkeypatch: pytest.MonkeyPatch
+):
     """Repeated SAFE previews must not consume headroom for later previews.
 
     Formerly each SAFE preview added its cost to an in-process accumulator, so
     the third $10k preview on $30k was refused although nothing was spent.
     """
-    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    await _seed_balance(fake_redis, 30_000.0)
+    fake_redis, _, _ = await _setup_reconciled_cbf_server(monkeypatch, 30_000.0)
 
     cbf, _ = make_cbf(gamma=1.0)
+    cbf._last_seen_epoch = 1
     before = dict(vars(cbf))
 
     mock_redis_mod = MagicMock()
     mock_redis_mod.get_raw_client = MagicMock(return_value=fake_redis)
 
-    with (
-        patch("src.gateway.governance.safety.cbf_engine.redis_client", mock_redis_mod),
-        patch(
-            "src.gateway.governance.safety.cbf_engine.asyncio.to_thread",
-            AsyncMock(return_value=None),
-        ),
-    ):
+    with patch("src.gateway.governance.safety.cbf_engine.redis_client", mock_redis_mod):
         verdicts = [
             await cbf.verify_action("execute_trade", {"amount": 10_000.0})
             for _ in range(5)
@@ -1030,6 +1129,9 @@ async def test_verify_action_never_accumulates_debits(make_cbf):
 class TestFenceEpochColdStartFailClosed:
     """Tests for B3a: fail-closed behavior when Redis is unavailable at init."""
 
+    @pytest.mark.covers(
+        "src.gateway.governance.safety.cbf_engine:ControlBarrierFunction._fetch_initial_fence_epoch_sync#Cannot initialize CBF: sync Redis client unavailable."
+    )
     def test_cbf_raises_initialization_error_when_redis_unavailable_in_production(self):
         """B3a: CBF must raise CBFInitializationError in production when Redis unavailable."""
         from src.cage_finance.invariants import CashBarrier, finance_cost_resolver
@@ -1219,20 +1321,29 @@ class TestStrictReplicationFailClosed:
     """
 
     @pytest.mark.asyncio
-    async def test_wait_timeout_triggers_rollback_in_strict_mode(self):
+    async def test_wait_timeout_triggers_rollback_in_strict_mode(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """P0: WAIT timeout with CAGE_STRICT_REPLICATION=true triggers rollback."""
-        from src.gateway.governance.safety.cbf_engine import ControlBarrierFunction
+        fake_redis, cbf, mock_redis_module = await _setup_reconciled_cbf_server(
+            monkeypatch, _SAFE_BALANCE
+        )
 
-        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-        await _seed_balance(fake_redis, _SAFE_BALANCE)
+        # Trigger a real WAIT timeout so _sync_to_replicas logs CBF_WAIT_TIMEOUT.
+        real_execute = fake_redis.execute_command
 
-        cbf, mock_redis_module = _make_cbf(fake_redis)
+        async def _wait_timeout(cmd: str, *args: object, **kwargs: object) -> object:
+            if str(cmd).upper() == "WAIT":
+                return 0
+            return await real_execute(cmd, *args, **kwargs)
 
-        # Mock _sync_to_replicas to return False (WAIT timeout)
-        cbf._sync_to_replicas = AsyncMock(return_value=False)
+        monkeypatch.setattr(fake_redis, "execute_command", _wait_timeout)
 
         # Mock rollback_state to track calls
         cbf.rollback_state = AsyncMock()
+
+        monkeypatch.setenv("CAGE_REDIS_WAIT_REPLICAS", "1")
+        monkeypatch.setenv("CAGE_STRICT_REPLICATION", "true")
 
         with (
             patch(
@@ -1261,20 +1372,30 @@ class TestStrictReplicationFailClosed:
         cbf.rollback_state.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_wait_timeout_logs_warning_when_strict_mode_disabled(self):
+    async def test_wait_timeout_logs_warning_when_strict_mode_disabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """P0: WAIT timeout without strict mode only logs warning, does not rollback."""
-        from src.gateway.governance.safety.cbf_engine import ControlBarrierFunction
+        fake_redis, cbf, mock_redis_module = await _setup_reconciled_cbf_server(
+            monkeypatch, _SAFE_BALANCE
+        )
 
-        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-        await _seed_balance(fake_redis, _SAFE_BALANCE)
+        # Trigger a real WAIT timeout so _sync_to_replicas logs CBF_WAIT_TIMEOUT.
+        real_execute = fake_redis.execute_command
 
-        cbf, mock_redis_module = _make_cbf(fake_redis)
+        async def _wait_timeout(cmd: str, *args: object, **kwargs: object) -> object:
+            if str(cmd).upper() == "WAIT":
+                return 0
+            return await real_execute(cmd, *args, **kwargs)
 
-        # Mock _sync_to_replicas to return False (WAIT timeout)
-        cbf._sync_to_replicas = AsyncMock(return_value=False)
+        monkeypatch.setattr(fake_redis, "execute_command", _wait_timeout)
 
         # Mock rollback_state to track calls
         cbf.rollback_state = AsyncMock()
+
+        monkeypatch.setenv("CAGE_ENV", "dev")
+        monkeypatch.setenv("CAGE_REDIS_WAIT_REPLICAS", "1")
+        monkeypatch.setenv("CAGE_STRICT_REPLICATION", "false")
 
         with (
             patch(
@@ -1307,20 +1428,22 @@ class TestStrictReplicationFailClosed:
         mock_logger.warning.assert_called()
 
     @pytest.mark.asyncio
-    async def test_wait_success_does_not_trigger_rollback(self):
+    async def test_wait_success_does_not_trigger_rollback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """P0: Successful WAIT does not trigger rollback even in strict mode."""
-        from src.gateway.governance.safety.cbf_engine import ControlBarrierFunction
-
-        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-        await _seed_balance(fake_redis, _SAFE_BALANCE)
-
-        cbf, mock_redis_module = _make_cbf(fake_redis)
+        _, cbf, mock_redis_module = await _setup_reconciled_cbf_server(
+            monkeypatch, _SAFE_BALANCE
+        )
 
         # Mock _sync_to_replicas to return True (WAIT succeeded)
         cbf._sync_to_replicas = AsyncMock(return_value=True)
 
         # Mock rollback_state to track calls
         cbf.rollback_state = AsyncMock()
+
+        monkeypatch.setenv("CAGE_REDIS_WAIT_REPLICAS", "1")
+        monkeypatch.setenv("CAGE_STRICT_REPLICATION", "true")
 
         with (
             patch(
@@ -1347,20 +1470,29 @@ class TestStrictReplicationFailClosed:
         cbf.rollback_state.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_strict_replication_requires_fence_epoch_enabled(self):
+    async def test_strict_replication_requires_fence_epoch_enabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """P0: Strict replication rollback only triggers when fence epoch is enabled."""
-        from src.gateway.governance.safety.cbf_engine import ControlBarrierFunction
+        fake_redis, cbf, mock_redis_module = await _setup_reconciled_cbf_server(
+            monkeypatch, _SAFE_BALANCE
+        )
 
-        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-        await _seed_balance(fake_redis, _SAFE_BALANCE)
+        # Trigger a real WAIT timeout so _sync_to_replicas logs CBF_WAIT_TIMEOUT.
+        real_execute = fake_redis.execute_command
 
-        cbf, mock_redis_module = _make_cbf(fake_redis)
+        async def _wait_timeout(cmd: str, *args: object, **kwargs: object) -> object:
+            if str(cmd).upper() == "WAIT":
+                return 0
+            return await real_execute(cmd, *args, **kwargs)
 
-        # Mock _sync_to_replicas to return False (WAIT timeout)
-        cbf._sync_to_replicas = AsyncMock(return_value=False)
+        monkeypatch.setattr(fake_redis, "execute_command", _wait_timeout)
 
         # Mock rollback_state to track calls
         cbf.rollback_state = AsyncMock()
+
+        monkeypatch.setenv("CAGE_REDIS_WAIT_REPLICAS", "1")
+        monkeypatch.setenv("CAGE_STRICT_REPLICATION", "true")
 
         with (
             patch(
@@ -1387,14 +1519,13 @@ class TestStrictReplicationFailClosed:
         cbf.rollback_state.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_no_wait_replicas_skips_replication_check(self):
+    async def test_no_wait_replicas_skips_replication_check(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """P0: When CAGE_REDIS_WAIT_REPLICAS=0, no replication check occurs."""
-        from src.gateway.governance.safety.cbf_engine import ControlBarrierFunction
-
-        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-        await _seed_balance(fake_redis, _SAFE_BALANCE)
-
-        cbf, mock_redis_module = _make_cbf(fake_redis)
+        _, cbf, mock_redis_module = await _setup_reconciled_cbf_server(
+            monkeypatch, _SAFE_BALANCE
+        )
 
         # Mock _sync_to_replicas - should never be called
         cbf._sync_to_replicas = AsyncMock(return_value=False)

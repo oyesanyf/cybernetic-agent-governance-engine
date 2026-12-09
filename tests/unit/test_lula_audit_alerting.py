@@ -222,8 +222,11 @@ class TestLulaAuditMetricPoisoningFix:
             is False
         )
 
-        # Aggregation over 1 older pass + 1 recent fail lowers safety_rate to 0.5
-        # AND preserves older_pass_ts rather than resetting A.5.3 evidence age!
+        # POAM-2026-201: `lula_audit` records are control-evaluation outputs for
+        # A.5.3 and MUST be excluded from A.5.3's own input denominator across
+        # both PASS and FAIL entries (preventing the self-referential feedback
+        # latch), while preserving dead-man SLA visibility via
+        # `get_last_passing_lula_audit_age_seconds()`.
         pass_rec = _make_lula_record(
             older_pass_ts,
             summary="lula_audit PASS: 26/26 active validations satisfied",
@@ -237,12 +240,17 @@ class TestLulaAuditMetricPoisoningFix:
             return_value=[fail_rec, pass_rec],
         ):
             metrics = _fetch_from_evidence_stream_sync("A.5.3", 24)
+            age_s, last_pass_iso = get_last_passing_lula_audit_age_seconds(
+                window_hours=24
+            )
 
-        assert metrics.total_traces == 2
-        assert metrics.passed_traces == 1
-        assert metrics.blocked_traces == 1
-        assert metrics.safety_rate == 0.5
-        assert metrics.evidence_age_seconds >= 7000
+        assert metrics.total_traces == 0
+        assert metrics.passed_traces == 0
+        assert metrics.blocked_traces == 0
+        assert metrics.safety_rate is None
+        assert metrics.self_evaluation_records_excluded == 2
+        assert age_s is not None and age_s >= 7000
+        assert last_pass_iso is not None
 
 
 # ---------------------------------------------------------------------------
@@ -894,10 +902,14 @@ def test_compliance_bridge_gmp_podmonitoring_and_promql_alert_policy_wiring() ->
     alert_tf = (repo / "infra/targets/gcp-gke/lula_alerting.tf").read_text(
         encoding="utf-8"
     )
-    assert alert_tf.count("condition_prometheus_query_language {") == 1
-    assert alert_tf.count("disable_metric_validation = true") == 1
+    assert alert_tf.count("condition_prometheus_query_language {") == 2
+    assert alert_tf.count("disable_metric_validation = true") == 2
     assert (
         'resource "google_monitoring_alert_policy" "lula_audit_pod_restart"' in alert_tf
+    )
+    assert (
+        'resource "google_monitoring_alert_policy" "lula_audit_insufficient_traffic"'
+        in alert_tf
     )
 
     lifecycle_sh = (repo / "scripts/staging_lifecycle.sh").read_text(encoding="utf-8")

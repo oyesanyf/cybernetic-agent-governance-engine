@@ -158,44 +158,44 @@
     "action": "execute_trade",
     "entry_points": {
       "validate_action": {
-        "outcome": "GovernanceError",
-        "first_violation_code": "[CBF_BARRIER_VIOLATED] RECONCILIATION_UNAVAILABLE: ledger sync timeout",
+        "outcome": "GovernanceInfrastructureError",
+        "first_violation_code": "[CBF_RECONCILIATION_UNAVAILABLE] RECONCILIATION_UNAVAILABLE: ledger sync timeout",
         "seal_issued": false,
         "collaborators_called": [
           "cbf.verify_action",
           "consensus_engine.check_consensus",
           "ftra_stage._ftra_boundary_check",
           "opa_client.evaluate_policy",
-          "publish_refusal",
+          "publish_infrastructure_block",
           "stpa_validator.validate"
         ]
       },
       "govern": {
-        "outcome": "GovernanceError",
-        "first_violation_code": "[CBF_BARRIER_VIOLATED] RECONCILIATION_UNAVAILABLE: ledger sync timeout",
+        "outcome": "GovernanceInfrastructureError",
+        "first_violation_code": "[CBF_RECONCILIATION_UNAVAILABLE] RECONCILIATION_UNAVAILABLE: ledger sync timeout",
         "seal_issued": false,
         "collaborators_called": [
           "cbf.atomic_verify_and_commit",
           "consensus_engine.check_consensus",
           "ftra_stage._ftra_boundary_check",
           "opa_client.evaluate_policy",
-          "publish_refusal",
+          "publish_infrastructure_block",
           "stpa_validator.validate"
         ]
       },
       "revalidate_post_hitl": {
-        "outcome": "GovernanceError",
-        "first_violation_code": "[CBF_BARRIER_VIOLATED] RECONCILIATION_UNAVAILABLE: ledger sync timeout",
+        "outcome": "GovernanceInfrastructureError",
+        "first_violation_code": "[CBF_RECONCILIATION_UNAVAILABLE] RECONCILIATION_UNAVAILABLE: ledger sync timeout",
         "seal_issued": false,
         "collaborators_called": [
           "cbf.atomic_verify_and_commit",
           "opa_client.evaluate_policy",
-          "publish_refusal"
+          "publish_infrastructure_block"
         ]
       },
       "verify": {
         "outcome": "DENY",
-        "first_violation_code": "CBF_BARRIER_VIOLATED",
+        "first_violation_code": "CBF_RECONCILIATION_UNAVAILABLE",
         "seal_issued": false,
         "collaborators_called": [
           "cbf.verify_action",
@@ -524,7 +524,7 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: score 0.60 < threshold 0.95. Violation: agent confidence below required minimum.",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: score 0.60 < threshold 0.95. Violation: agent confidence below required minimum.",
         "seal_issued": false,
         "collaborators_called": [
           "cbf.verify_action",
@@ -580,7 +580,7 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: score 0.85 < threshold 0.95. Violation: agent confidence below required minimum.",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: score 0.85 < threshold 0.95. Violation: agent confidence below required minimum.",
         "seal_issued": false,
         "collaborators_called": [
           "cbf.verify_action",
@@ -623,7 +623,7 @@
     "entry_points": {
       "validate_action": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score is NaN (invalid)",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score is NaN (invalid)",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -634,7 +634,7 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score is NaN (invalid)",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score is NaN (invalid)",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -671,7 +671,7 @@
     "entry_points": {
       "validate_action": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score is infinite (invalid)",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score is infinite (invalid)",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -682,7 +682,7 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score is infinite (invalid)",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score is infinite (invalid)",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -719,7 +719,7 @@
     "entry_points": {
       "validate_action": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score 1.5 exceeds maximum 1.0",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score 1.5 exceeds maximum 1.0",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -730,7 +730,7 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score 1.5 exceeds maximum 1.0",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score 1.5 exceeds maximum 1.0",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -767,7 +767,7 @@
     "entry_points": {
       "validate_action": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score -0.1 is negative (invalid)",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score -0.1 is negative (invalid)",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -778,7 +778,7 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score -0.1 is negative (invalid)",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score -0.1 is negative (invalid)",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -815,7 +815,7 @@
     "entry_points": {
       "validate_action": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score invalid type: str",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score invalid type: str",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -826,7 +826,7 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score invalid type: str",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score invalid type: str",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -863,7 +863,7 @@
     "entry_points": {
       "validate_action": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score missing (required for all actions)",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score missing (required for all actions)",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -874,7 +874,7 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: Confidence score missing (required for all actions)",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: Confidence score missing (required for all actions)",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
@@ -1022,21 +1022,21 @@
     "action": "execute_trade",
     "entry_points": {
       "validate_action": {
-        "outcome": "GovernanceError",
-        "first_violation_code": "[FTRA_REGISTRY_UNAVAILABLE] FTRA Boundary Check: the terminal registry could not be loaded; refusing 'execute_trade' (fail-closed).",
+        "outcome": "GovernanceInfrastructureError",
+        "first_violation_code": "[FTRA_REGISTRY_UNAVAILABLE] FTRA Boundary Check: the terminal registry could not be loaded; blocking 'execute_trade' (fail-closed).",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
-          "publish_refusal"
+          "publish_infrastructure_block"
         ]
       },
       "govern": {
-        "outcome": "GovernanceError",
-        "first_violation_code": "[FTRA_REGISTRY_UNAVAILABLE] FTRA Boundary Check: the terminal registry could not be loaded; refusing 'execute_trade' (fail-closed).",
+        "outcome": "GovernanceInfrastructureError",
+        "first_violation_code": "[FTRA_REGISTRY_UNAVAILABLE] FTRA Boundary Check: the terminal registry could not be loaded; blocking 'execute_trade' (fail-closed).",
         "seal_issued": false,
         "collaborators_called": [
           "ftra_stage._ftra_boundary_check",
-          "publish_refusal"
+          "publish_infrastructure_block"
         ]
       },
       "revalidate_post_hitl": {
@@ -1278,9 +1278,10 @@
     "entry_points": {
       "validate_action": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[INVALID_REQUEST_PARAMS] Invalid parameters for execute_trade_bounded: venue must not be empty",
+        "first_violation_code": "[BOUNDING_B1_HARD_BLOCK] Max notional exceeded",
         "seal_issued": false,
         "collaborators_called": [
+          "bounding_registry.evaluate_all",
           "ftra_stage._ftra_boundary_check",
           "opa_client.evaluate_policy",
           "publish_refusal",
@@ -1289,9 +1290,10 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[INVALID_REQUEST_PARAMS] Invalid parameters for execute_trade_bounded: venue must not be empty",
+        "first_violation_code": "[BOUNDING_B1_HARD_BLOCK] Max notional exceeded",
         "seal_issued": false,
         "collaborators_called": [
+          "bounding_registry.evaluate_all",
           "ftra_stage._ftra_boundary_check",
           "opa_client.evaluate_policy",
           "publish_refusal",
@@ -1310,9 +1312,10 @@
       },
       "verify": {
         "outcome": "DENY",
-        "first_violation_code": "INVALID_REQUEST_PARAMS",
+        "first_violation_code": "BOUNDING_B1_HARD_BLOCK",
         "seal_issued": false,
         "collaborators_called": [
+          "bounding_registry.evaluate_all",
           "ftra_stage._ftra_boundary_check",
           "opa_client.evaluate_policy",
           "stpa_validator.validate"
@@ -1325,21 +1328,26 @@
     "action": "execute_trade_bounded",
     "entry_points": {
       "validate_action": {
-        "outcome": "GovernanceError",
-        "first_violation_code": "[INVALID_REQUEST_PARAMS] Invalid parameters for execute_trade_bounded: venue must not be empty",
+        "outcome": "REQUIRE_APPROVAL",
+        "first_violation_code": "BOUNDING_B6_HITL_ESCALATE",
         "seal_issued": false,
         "collaborators_called": [
+          "bounding_registry.evaluate_all",
+          "cbf.verify_action",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
           "opa_client.evaluate_policy",
-          "publish_refusal",
           "stpa_validator.validate"
         ]
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[INVALID_REQUEST_PARAMS] Invalid parameters for execute_trade_bounded: venue must not be empty",
+        "first_violation_code": "[BOUNDING_B6_HITL_ESCALATE] High impact trade requires human approval",
         "seal_issued": false,
         "collaborators_called": [
+          "bounding_registry.evaluate_all",
+          "cbf.verify_action",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
           "opa_client.evaluate_policy",
           "publish_refusal",
@@ -1358,9 +1366,12 @@
       },
       "verify": {
         "outcome": "DENY",
-        "first_violation_code": "INVALID_REQUEST_PARAMS",
+        "first_violation_code": "BOUNDING_B6_HITL_ESCALATE",
         "seal_issued": false,
         "collaborators_called": [
+          "bounding_registry.evaluate_all",
+          "cbf.verify_action",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
           "opa_client.evaluate_policy",
           "stpa_validator.validate"
@@ -1461,7 +1472,7 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: score 0.50 < threshold 0.95. Violation: agent confidence below required minimum.",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: score 0.50 < threshold 0.95. Violation: agent confidence below required minimum.",
         "seal_issued": false,
         "collaborators_called": [
           "cbf.verify_action",
@@ -1504,7 +1515,7 @@
     "entry_points": {
       "validate_action": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: score 0.50 < threshold 0.95. Violation: agent confidence below required minimum.",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: score 0.50 < threshold 0.95. Violation: agent confidence below required minimum.",
         "seal_issued": false,
         "collaborators_called": [
           "cbf.verify_action",
@@ -1518,7 +1529,7 @@
       },
       "govern": {
         "outcome": "GovernanceError",
-        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.5.2 Confidence Violation: score 0.50 < threshold 0.95. Violation: agent confidence below required minimum.",
+        "first_violation_code": "[CTRL_AGT_001] ISO 42001 \u00a7A.8.4 Confidence Violation: score 0.50 < threshold 0.95. Violation: agent confidence below required minimum.",
         "seal_issued": false,
         "collaborators_called": [
           "cbf.verify_action",
@@ -1605,22 +1616,30 @@
     "action": "execute_trade",
     "entry_points": {
       "validate_action": {
-        "outcome": "GovernanceError",
-        "first_violation_code": "[TEST_VIOLATION] amount exceeds limit",
+        "outcome": "NARROW",
+        "first_violation_code": "TEST_VIOLATION",
         "seal_issued": false,
         "collaborators_called": [
+          "cbf.verify_action",
+          "consensus_engine.check_consensus",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
-          "publish_refusal",
+          "opa_client.evaluate_policy",
           "stpa_validator.validate"
         ]
       },
       "govern": {
-        "outcome": "GovernanceError",
-        "first_violation_code": "[TEST_VIOLATION] amount exceeds limit",
-        "seal_issued": false,
+        "outcome": "ALLOW",
+        "first_violation_code": null,
+        "seal_issued": true,
         "collaborators_called": [
+          "cbf.atomic_verify_and_commit",
+          "cbf.verify_action",
+          "consensus_engine.check_consensus",
+          "fiscal_guard.reserve",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
-          "publish_refusal",
+          "opa_client.evaluate_policy",
           "stpa_validator.validate"
         ]
       },
@@ -1639,7 +1658,11 @@
         "first_violation_code": "TEST_VIOLATION",
         "seal_issued": false,
         "collaborators_called": [
+          "cbf.verify_action",
+          "consensus_engine.check_consensus",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
+          "opa_client.evaluate_policy",
           "stpa_validator.validate"
         ]
       }
@@ -1654,7 +1677,11 @@
         "first_violation_code": "[TEST_VIOLATION] amount exceeds limit",
         "seal_issued": false,
         "collaborators_called": [
+          "cbf.verify_action",
+          "consensus_engine.check_consensus",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
+          "opa_client.evaluate_policy",
           "publish_refusal",
           "stpa_validator.validate"
         ]
@@ -1664,7 +1691,11 @@
         "first_violation_code": "[TEST_VIOLATION] amount exceeds limit",
         "seal_issued": false,
         "collaborators_called": [
+          "cbf.verify_action",
+          "consensus_engine.check_consensus",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
+          "opa_client.evaluate_policy",
           "publish_refusal",
           "stpa_validator.validate"
         ]
@@ -1684,7 +1715,11 @@
         "first_violation_code": "TEST_VIOLATION",
         "seal_issued": false,
         "collaborators_called": [
+          "cbf.verify_action",
+          "consensus_engine.check_consensus",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
+          "opa_client.evaluate_policy",
           "stpa_validator.validate"
         ]
       }
@@ -1699,7 +1734,11 @@
         "first_violation_code": "[TEST_VIOLATION] amount exceeds limit",
         "seal_issued": false,
         "collaborators_called": [
+          "cbf.verify_action",
+          "consensus_engine.check_consensus",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
+          "opa_client.evaluate_policy",
           "publish_refusal",
           "stpa_validator.validate"
         ]
@@ -1709,7 +1748,11 @@
         "first_violation_code": "[TEST_VIOLATION] amount exceeds limit",
         "seal_issued": false,
         "collaborators_called": [
+          "cbf.verify_action",
+          "consensus_engine.check_consensus",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
+          "opa_client.evaluate_policy",
           "publish_refusal",
           "stpa_validator.validate"
         ]
@@ -1729,7 +1772,11 @@
         "first_violation_code": "TEST_VIOLATION",
         "seal_issued": false,
         "collaborators_called": [
+          "cbf.verify_action",
+          "consensus_engine.check_consensus",
+          "fiscal_guard.would_accept",
           "ftra_stage._ftra_boundary_check",
+          "opa_client.evaluate_policy",
           "stpa_validator.validate"
         ]
       }

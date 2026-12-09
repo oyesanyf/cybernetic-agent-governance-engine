@@ -28,7 +28,7 @@
 # To bump the base: resolve the new digest of cgr.dev/chainguard/wolfi-base:latest
 # and update WOLFI_BASE in all four Python Dockerfiles together (including
 # deployment/docker/Dockerfile.nemo).
-ARG WOLFI_BASE=cgr.dev/chainguard/wolfi-base@sha256:f15fea2f49cb14dceaea491fcbde0d35e0c190126a744ac05a9838440d47d994
+ARG WOLFI_BASE=cgr.dev/chainguard/wolfi-base@sha256:37b0731176b66bf79b928f00b7f0c650d18c633a862ac6b131eef58d2072e709
 
 # ---------------------------------------------------------------------------
 # Stage 1 — builder
@@ -56,8 +56,11 @@ RUN uv venv /app/.venv
 ENV VIRTUAL_ENV=/app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
 
-# Copy dependency definitions — both files required for uv sync --frozen
+# Copy dependency definitions and standalone cage-client package source (builder
+# only — uv builds a non-editable wheel into /app/.venv/lib/.../site-packages;
+# packages/ is never copied into the runtime stage).
 COPY pyproject.toml uv.lock ./
+COPY packages/cage-client /app/packages/cage-client
 
 # Install locked dependencies exactly as resolved by uv lock.
 # --frozen enforces the lockfile; --no-dev skips test/lint extras.
@@ -71,10 +74,13 @@ COPY pyproject.toml uv.lock ./
 # --extra compliance pulls dowhy (Tier 6 causal gatekeeper, No-Direct-Bind Gap 4)
 RUN uv sync --frozen --no-dev --extra advisor --extra langfuse --extra gateway --extra nemo --extra compliance --no-install-project
 
-# Install spaCy large model via direct wheel URL (avoids CDN redirect failures).
-# Target the venv explicitly so the package lands in /app/.venv.
-RUN uv pip install --python /app/.venv --no-cache \
-    "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl"
+# Download and cryptographically verify spaCy en_core_web_lg 3.8.0 wheel via --require-hashes.
+# --no-config prevents uv from reading [tool.uv].override-dependencies (which uses >= pins) in --require-hashes mode.
+RUN printf '%s\n' \
+    'en-core-web-lg @ https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl --hash=sha256:293e9547a655b25499198ab15a525b05b9407a75f10255e405e8c3854329ab63' \
+    > /tmp/spacy-model.requirements.txt \
+    && uv pip install --no-config --python /app/.venv --no-cache --no-deps --require-hashes -r /tmp/spacy-model.requirements.txt \
+    && rm -f /tmp/spacy-model.requirements.txt
 
 # ---------------------------------------------------------------------------
 # Stage 2 — runtime

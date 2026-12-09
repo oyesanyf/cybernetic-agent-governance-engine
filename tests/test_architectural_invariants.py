@@ -42,7 +42,7 @@ from src.gateway.governance.seams.actuation import (
     ActuationReceipt,
     ExecutionClearance,
 )
-from tests.fixtures.trade_inputs import trade_governor
+from tests.fixtures.trade_inputs import sealed_governance, trade_governor
 
 pytestmark = [pytest.mark.unit, pytest.mark.local]
 
@@ -202,37 +202,57 @@ def test_no_literal_routing_seal_in_src():
 
 
 def test_defer_queue_resolve_is_internal_only():
-    """
-    Verify that DeferQueue._resolve() is called ONLY within defer_queue.py.
-
-    Architectural Invariant:
-        DeferQueue._resolve is an internal method that MUST NOT be called
-        by checking the receiver type. Only calls on queue._resolve where
-        queue is typed as DeferQueue should be allowed.
-
-    Enforcement:
-        Parse AST of defer_queue.py to verify _resolve is private (leading underscore).
-        The Python convention enforces this as a private API contract.
-    """
+    """Verify that DeferQueue._resolve() is called ONLY within defer_queue.py."""
     src_root = Path(__file__).parent.parent / "src"
     defer_queue_file = src_root / "gateway" / "governance" / "defer_queue.py"
 
-    # Verify _resolve method exists and is private (leading underscore)
-    tree = ast.parse(defer_queue_file.read_text())
-
+    # 1. DeferQueue._resolve exists and is private in defer_queue.py
+    tree = ast.parse(defer_queue_file.read_text(encoding="utf-8"))
     has_resolve_method = False
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and node.name == "DeferQueue":
             for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if item.name == "_resolve":
-                        has_resolve_method = True
-                        # Verify it starts with underscore (private convention)
-                        assert item.name.startswith("_"), (
-                            "DeferQueue._resolve must be private (leading underscore)"
-                        )
-
+                if (
+                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and item.name == "_resolve"
+                ):
+                    has_resolve_method = True
+                    break
     assert has_resolve_method, "DeferQueue._resolve method not found"
+
+    # 2. No file outside defer_queue.py may reference ._resolve unless it is a
+    # self._resolve(...) call on a class that defines its own _resolve method.
+    external_refs: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        if py_file == defer_queue_file:
+            continue
+        source = py_file.read_text(encoding="utf-8")
+        if "_resolve" not in source:
+            continue
+        mod_tree = ast.parse(source, filename=str(py_file))
+        own_resolve_classes = {
+            cls.name
+            for cls in ast.walk(mod_tree)
+            if isinstance(cls, ast.ClassDef)
+            and any(
+                isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and m.name == "_resolve"
+                for m in cls.body
+            )
+        }
+        for node in ast.walk(mod_tree):
+            if isinstance(node, ast.Attribute) and node.attr == "_resolve":
+                is_self_call = (
+                    isinstance(node.value, ast.Name)
+                    and node.value.id == "self"
+                    and bool(own_resolve_classes)
+                )
+                if not is_self_call:
+                    rel = py_file.relative_to(src_root.parent)
+                    external_refs.append(f"{rel}:{node.lineno}")
+    assert external_refs == [], (
+        f"DeferQueue._resolve referenced outside defer_queue.py: {external_refs}"
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -254,6 +274,7 @@ async def test_execute_trade_action_traverses_actuator():
         and assert that actuate() was called with a valid ExecutionClearance.
     """
     from src.cage_finance.tools.tool_provider import execute_trade_action
+    from src.gateway.governance.commit_outcome import CommitStatus
 
     # Create a spy receipt that will be returned by the mocked actuate()
     spy_receipt = ActuationReceipt(
@@ -275,8 +296,8 @@ async def test_execute_trade_action_traverses_actuator():
         with patch(
             "src.cage_finance.tools.tool_provider.enforce_governance"
         ) as mock_governance:
-            # Mock governance to return a seal
-            mock_governance.return_value = "test-seal-" + "a" * 56
+            # Mock governance to return a sealed action over the tool's params
+            mock_governance.side_effect = sealed_governance("test-seal-" + "a" * 56)
 
             with patch(
                 "src.gateway.governance.routing_seal.verify_and_consume_seal"
@@ -291,13 +312,23 @@ async def test_execute_trade_action_traverses_actuator():
                     mock_redis.get = AsyncMock(return_value=None)
 
                     # Execute a trade action
+                    import fakeredis.aioredis
+
+                    from src.gateway.governance.execution_idempotency import (
+                        ExecutionLedger,
+                    )
+
+                    gov = trade_governor()
+                    gov.components.execution_ledger = ExecutionLedger(
+                        fakeredis.aioredis.FakeRedis()
+                    )
                     result = await execute_trade_action(
                         symbol="AAPL",
                         amount=10.0,
                         currency="USD",
                         confidence=0.95,
-                        transaction_id=str(uuid.uuid4()),
-                        governor=trade_governor(),
+                        idempotency_key=str(uuid.uuid4()),
+                        governor=gov,
                     )
 
     # Assert the actuate spy was called
@@ -318,7 +349,8 @@ async def test_execute_trade_action_traverses_actuator():
     )
 
     # Assert result reflects actuation success
-    assert "EXECUTED" in result or "Receipt ID" in result
+    assert result.status is CommitStatus.EXECUTED, result
+    assert "Receipt ID" in result.message
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -410,9 +442,19 @@ async def test_validate_action_returns_canonical_envelope(monkeypatch):
         Invoke POST /validate-action on governance_app and assert the response
         contains the required canonical envelope structure.
     """
+    import fakeredis.aioredis
     from httpx import ASGITransport, AsyncClient
 
     from src.gateway.server.governance_middleware import governance_app
+    from tests.fixtures.enforcing_bootstrap import install_hermetic_enforcing_bootstrap
+
+    install_hermetic_enforcing_bootstrap(monkeypatch)
+    quarantine_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(governance_app.state, "redis", quarantine_redis, raising=False)
+    monkeypatch.setattr(
+        "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+        quarantine_redis,
+    )
 
     # Prepare a minimal validate-action request
     request_body = {
@@ -422,7 +464,7 @@ async def test_validate_action_returns_canonical_envelope(monkeypatch):
             "amount": 10.0,
             "currency": "USD",
             "confidence": 0.95,
-            "transaction_id": str(uuid.uuid4()),
+            "idempotency_key": str(uuid.uuid4()),
             "trader_id": "test-agent",
             "trader_role": "junior",
             "dry_run": True,

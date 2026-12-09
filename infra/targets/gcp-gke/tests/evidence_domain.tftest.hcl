@@ -25,7 +25,14 @@
 #   4. prod refuses single-project custody unless external_evidence_domain_enabled = true
 #      or evidence_project_id != project_id, while staging allows single-project mode.
 
-mock_provider "google" {}
+mock_provider "google" {
+  mock_data "google_monitoring_notification_channel" {
+    defaults = {
+      enabled = true
+      name    = "projects/cage-test-project/notificationChannels/12345"
+    }
+  }
+}
 mock_provider "helm" {}
 mock_provider "kubernetes" {}
 mock_provider "random" {}
@@ -63,10 +70,17 @@ override_module {
 }
 
 variables {
-  project_id                     = "evidence-test-project"
-  authorized_networks            = [{ cidr = "203.0.113.7/32", display_name = "test" }]
-  langfuse_compliance_public_key = "fake-compliance-public-key"
-  langfuse_compliance_secret_key = "fake-compliance-secret-key"
+  project_id                        = "evidence-test-project"
+  authorized_networks               = [{ cidr = "203.0.113.7/32", display_name = "test" }]
+  langfuse_compliance_public_key    = "fake-compliance-public-key"
+  langfuse_compliance_secret_key    = "fake-compliance-secret-key"
+  trusted_operator_identities       = ["risk-officer-1@hitl-test.internal", "risk-officer-2@hitl-test.internal"]
+  operator_oidc_issuer              = "https://idp.hitl-test.internal"
+  operator_oidc_audience            = "cage-compliance-bridge"
+  operator_jwks_uri                 = "https://idp.hitl-test.internal/.well-known/jwks.json"
+  operator_webauthn_rp_id           = "console.hitl-test.internal"
+  operator_webauthn_allowed_origins = ["https://console.hitl-test.internal"]
+  live_test_operator_principals     = ["user:qa-operator@hitl-test.internal"]
 }
 
 run "staging_single_project_binds_gcs_service_agent_and_hsm_cmek" {
@@ -204,10 +218,52 @@ run "prod_refuses_single_project_evidence_domain_without_external_or_distinct_pr
   command = plan
 
   variables {
-    environment = "prod"
+    environment                   = "prod"
+    live_test_operator_principals = []
   }
 
   expect_failures = [terraform_data.evidence_domain_isolation_guard]
+}
+
+run "staging_certification_mode_refuses_single_project_evidence_domain" {
+  command = plan
+
+  variables {
+    certification_mode = true
+  }
+
+  expect_failures = [terraform_data.evidence_domain_isolation_guard]
+}
+
+run "staging_certification_mode_with_separate_evidence_project_locks_custody_2555d" {
+  command = plan
+
+  override_data {
+    target          = module.evidence_domain.data.google_project.evidence[0]
+    override_during = plan
+    values = {
+      number = "987654321098"
+    }
+  }
+
+  variables {
+    certification_mode  = true
+    evidence_project_id = "dedicated-evidence-custody-proj"
+  }
+
+  assert {
+    condition = (
+      module.evidence_domain.cross_project_isolated &&
+      local.cross_project_evidence_custody &&
+      local.telemetry_retention_period_seconds == 86400 &&
+      local.evidence_retention_period_seconds == 220752000 &&
+      module.worm_bucket.retention_period_seconds == 220752000 &&
+      module.worm_bucket.retention_locked &&
+      google_storage_bucket.langfuse_event_upload.retention_policy[0].retention_period == 86400 &&
+      google_storage_bucket.langfuse_event_upload.retention_policy[0].is_locked
+    )
+    error_message = "certification_mode with dedicated evidence_project_id must isolate CMEK/custody cross-project and lock WORM evidence for 2555d while keeping telemetry at 1d"
+  }
 }
 
 run "external_evidence_domain_plans_zero_managed_custody_resources" {
@@ -218,6 +274,7 @@ run "external_evidence_domain_plans_zero_managed_custody_resources" {
     external_evidence_domain_enabled = true
     evidence_project_id              = "external-evidence-custody-proj"
     external_evidence_cmek_key_id    = "projects/external-evidence-custody-proj/locations/us-central1/keyRings/cage-evidence-custody-keyring-prod/cryptoKeys/cage-evidence-cmek-key"
+    live_test_operator_principals    = []
   }
 
   assert {
@@ -450,4 +507,85 @@ run "bound_genesis_rotation_refuses_unpaired_or_malformed_digests" {
   }
 
   expect_failures = [helm_release.gateway]
+}
+
+run "cross_project_durable_custody_survives_workload_project_deletion" {
+  command = plan
+
+  module {
+    source = "../../modules/evidence_domain"
+  }
+
+  override_data {
+    target          = data.google_project.evidence[0]
+    override_during = plan
+    values = {
+      number = "987654321098"
+    }
+  }
+
+  variables {
+    evidence_project_id             = "persistent-evidence-custody-proj"
+    workload_project_id             = "ephemeral-workload-proj"
+    environment                     = "prod"
+    region                          = "us-central1"
+    cage_deployment_region          = "US_FED"
+    evidence_bucket_name            = "persistent-evidence-custody-proj-evidence-worm-prod"
+    retention_period_seconds        = 220752000
+    retention_locked                = true
+    custodian_service_account_email = "cage-compliance-bridge@ephemeral-workload-proj.iam.gserviceaccount.com"
+    deployer_service_account_email  = "sa-cage-deployer@ephemeral-workload-proj.iam.gserviceaccount.com"
+    offline_verifier_principal      = "serviceAccount:custody-verifier@persistent-evidence-custody-proj.iam.gserviceaccount.com"
+  }
+
+  assert {
+    condition = (
+      google_kms_key_ring.evidence_custody[0].project == "persistent-evidence-custody-proj" &&
+      google_storage_bucket.audit_logs_worm[0].project == "persistent-evidence-custody-proj" &&
+      !can(regex("@ephemeral-workload-proj\\.iam\\.gserviceaccount\\.com$", output.gcs_service_agent_email)) &&
+      !can(regex("@ephemeral-workload-proj\\.iam\\.gserviceaccount\\.com$", google_storage_bucket_iam_member.offline_verifier_evidence_viewer[0].member)) &&
+      !can(regex("@ephemeral-workload-proj\\.iam\\.gserviceaccount\\.com$", google_storage_bucket_iam_member.offline_verifier_audit_logs_viewer[0].member)) &&
+      alltrue([
+        for member in output.cmek_crypto_operator_members :
+        member == "serviceAccount:cage-compliance-bridge@ephemeral-workload-proj.iam.gserviceaccount.com" ||
+        !can(regex("@ephemeral-workload-proj\\.iam\\.gserviceaccount\\.com$", member))
+      ])
+    )
+    error_message = "Durable WORM read/decrypt custody (evidence_cmek, GCS agent, audit_logs_worm, offline_verifier) must reference zero principals in ephemeral workload_project_id"
+  }
+}
+
+run "cross_project_refuses_workload_project_offline_verifier_principal" {
+  command = plan
+
+  module {
+    source = "../../modules/evidence_domain"
+  }
+
+  override_data {
+    target          = data.google_project.evidence[0]
+    override_during = plan
+    values = {
+      number = "987654321098"
+    }
+  }
+
+  variables {
+    evidence_project_id             = "persistent-evidence-custody-proj"
+    workload_project_id             = "ephemeral-workload-proj"
+    environment                     = "prod"
+    region                          = "us-central1"
+    cage_deployment_region          = "US_FED"
+    evidence_bucket_name            = "persistent-evidence-custody-proj-evidence-worm-prod"
+    retention_period_seconds        = 220752000
+    retention_locked                = true
+    custodian_service_account_email = "cage-compliance-bridge@ephemeral-workload-proj.iam.gserviceaccount.com"
+    deployer_service_account_email  = "sa-cage-deployer@ephemeral-workload-proj.iam.gserviceaccount.com"
+    offline_verifier_principal      = "serviceAccount:orphaned-verifier@ephemeral-workload-proj.iam.gserviceaccount.com"
+  }
+
+  expect_failures = [
+    google_storage_bucket_iam_member.offline_verifier_evidence_viewer,
+    google_storage_bucket_iam_member.offline_verifier_audit_logs_viewer,
+  ]
 }

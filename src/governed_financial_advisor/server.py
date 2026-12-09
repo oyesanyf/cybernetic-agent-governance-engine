@@ -12,21 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import logging
 import os
 import traceback
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from langgraph.types import Command
 from opentelemetry import trace
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 try:
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
@@ -64,12 +67,19 @@ from src.governed_financial_advisor.graph.checkpointer import CheckpointDurabili
 from src.governed_financial_advisor.graph.graph import create_graph
 from src.governed_financial_advisor.infrastructure.auth import (
     ADVISOR_DEFAULT_THREAD_PREFIX,
-    require_api_key,
+    CallerCredentialKind,
+    _extract_user_oidc_token,
+    require_api_key_or_user_token,
+    require_service_api_key,
     require_thread_owner,
     resolve_request_principal,
+    verify_user_oidc_token,
+)
+from src.governed_financial_advisor.models.principal import (
+    PRINCIPAL_MAX_LEN,
+    PRINCIPAL_PATTERN,
 )
 from src.governed_financial_advisor.models.query import QueryRequest, QueryResponse
-from src.governed_financial_advisor.tools.api import tools_router
 from src.governed_financial_advisor.utils.context import (
     principal_verified_context,
     user_context,
@@ -88,16 +98,22 @@ if ENABLE_TRACING:
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # type: ignore[no-untyped-def]
     # Startup: refuse to run with any signing identity (POAM-2026-079). The
-    # advisor is an untrusted client of the gateway; it hosts no governor.
+    # advisor is an untrusted client of the gateway; it hosts no governor. An
+    # enforcing posture also refuses the caller-asserted principal override:
+    # it must authenticate the end user.
     import asyncio
 
     from src.gateway.governance.pii_redactor_factory import ensure_pii_engines
     from src.gateway.observability.langfuse_utils import get_prompt_registry
+    from src.governed_financial_advisor.infrastructure.auth import (
+        assert_no_asserted_principal_in_enforcing_posture,
+    )
     from src.governed_financial_advisor.infrastructure.identity_guard import (
         assert_no_signing_identity,
     )
 
     assert_no_signing_identity()
+    assert_no_asserted_principal_in_enforcing_posture()
 
     # Warm Presidio PII engines off the event loop and pre-populate PromptRegistry
     await asyncio.to_thread(ensure_pii_engines)
@@ -170,7 +186,10 @@ if (
         server_request_hook=server_request_hook,
         excluded_urls="health,docs,openapi.json,favicon.ico,mcp",
     )  # Only trace meaningful agent routes; health/docs/scanners are excluded
-app.include_router(tools_router)
+# The advisor exposes no tool-dispatch route. Governed tools run in the gateway,
+# whose own /tools/execute and /mcp admit only trusted workload identities; the
+# advisor reaches them only from inside the graph after /agent/query has verified
+# the end user's principal and thread ownership.
 
 if (
     os.environ.get("CAGE_ENV", "prod").lower() == "dev"
@@ -186,7 +205,59 @@ from src.governed_financial_advisor.graph.nodes.approval_contract import (
     ApprovalDecision as ApprovalResumeRequest,
 )
 
-# Deprecated class definition removed. Use ApprovalDecision directly.
+
+class AgentResumeRequest(ApprovalResumeRequest):
+    """Request body for ``POST /agent/resume`` (service-authenticated HITL continuation)."""
+
+    thread_id: str = Field(min_length=1, max_length=256)
+    user_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=PRINCIPAL_MAX_LEN,
+        pattern=PRINCIPAL_PATTERN,
+    )
+
+    @field_validator("thread_id", "reviewer")
+    @classmethod
+    def _require_non_blank_str(cls, value: str) -> str:
+        if not value or not value.strip():
+            raise ValueError("Field must be a non-blank string")
+        return value.strip()
+
+
+def _resolve_callback_factory(graph: Any) -> Any:
+    """Return ``graph._provider_02_callback_factory`` when explicitly configured."""
+    if inspect.getattr_static(graph, "_provider_02_callback_factory", None) is None:
+        return None
+    cb_factory = getattr(graph, "_provider_02_callback_factory", None)
+    return cb_factory if callable(cb_factory) else None
+
+
+def _build_invoke_config(graph: Any, thread_id: str) -> dict[str, Any]:
+    """Build LangGraph ``ainvoke`` config with per-thread Provider 02 callback when enabled."""
+    invoke_config: dict[str, Any] = {
+        "recursion_limit": 100,
+        "configurable": {"thread_id": thread_id},
+    }
+    cb_factory = _resolve_callback_factory(graph)
+    if cb_factory is not None:
+        invoke_config["callbacks"] = [cb_factory(thread_id)]
+    return invoke_config
+
+
+def _extract_final_response_text(res: Any) -> str:
+    """Extract the terminal assistant message text from a LangGraph state dictionary."""
+    messages = res.get("messages", []) if isinstance(res, Mapping) else []
+    if messages:
+        last_msg = messages[-1]
+        if hasattr(last_msg, "content"):
+            return str(last_msg.content)
+        if isinstance(last_msg, dict):
+            return str(last_msg.get("content", ""))
+        if isinstance(last_msg, tuple) and len(last_msg) >= 2:
+            return str(last_msg[1])
+        return str(last_msg)
+    return "No response generated."
 
 
 class RefinementTriggerRequest(BaseModel):
@@ -290,10 +361,13 @@ async def health_check(request: Request):  # type: ignore[no-untyped-def]
 async def query_agent(  # type: ignore[no-untyped-def]
     req: QueryRequest,
     request: Request,
-    _auth: str = Depends(require_api_key),
+    _auth: CallerCredentialKind = Depends(require_api_key_or_user_token),
 ):
     """
     Main agent query endpoint.
+
+    The only route that accepts an end-user OIDC JWT as its credential
+    (:func:`require_api_key_or_user_token`); every other route is service-only.
 
     NeMo guardrails are enforced exclusively inside the LangGraph:
       - ``nemo_guardrail_node``    : mandatory first node — input rail
@@ -399,15 +473,15 @@ async def query_agent(  # type: ignore[no-untyped-def]
         import asyncio as _asyncio
 
         _GRAPH_TIMEOUT_SECONDS = float(os.environ.get("GRAPH_TIMEOUT_SECONDS", "240"))
+        invoke_config = _build_invoke_config(
+            request.app.state.graph, effective_thread_id
+        )
         logger.debug("Invoking Graph with prompt '%s'", req.prompt)
         try:
             res = await _asyncio.wait_for(
                 request.app.state.graph.ainvoke(
                     {"messages": [("user", req.prompt)], "user_id": principal.user_id},
-                    {
-                        "recursion_limit": 100,
-                        "configurable": {"thread_id": effective_thread_id},
-                    },
+                    invoke_config,
                 ),
                 timeout=_GRAPH_TIMEOUT_SECONDS,
             )
@@ -430,19 +504,7 @@ async def query_agent(  # type: ignore[no-untyped-def]
         # Extract the final response.  When the guardrail node blocks, the graph
         # terminates early via END without adding an AI message — the last message
         # is the user input.  In that case we surface the guardrail reason instead.
-        messages = res.get("messages", []) if res else []
-        if messages:
-            last_msg = messages[-1]
-            if hasattr(last_msg, "content"):
-                final_response_text = str(last_msg.content)
-            elif isinstance(last_msg, dict):
-                final_response_text = str(last_msg.get("content", ""))
-            elif isinstance(last_msg, tuple) and len(last_msg) >= 2:
-                final_response_text = str(last_msg[1])
-            else:
-                final_response_text = str(last_msg)
-        else:
-            final_response_text = "No response generated."
+        final_response_text = _extract_final_response_text(res)
 
         # If the guardrail blocked the request, return a safe user-facing message.
         if res and res.get("guardrail_blocked"):
@@ -494,22 +556,219 @@ async def query_agent(  # type: ignore[no-untyped-def]
 # Approval endpoints (Phase 1b — LangGraph interrupt / Command)
 # ---------------------------------------------------------------------------
 
+#: Interrupt payload fields the owner of a pending approval sees. Gateway
+#: deferral handles (``deferred_id``, ``defer_id``) are never included at any
+#: depth: they belong to reviewers at the compliance bridge
+#: (``GET /v1/defer/pending``, ``POST /v1/defer/{deferred_id}/escalate``), not
+#: to the end user.
+_PENDING_APPROVAL_FIELDS: tuple[str, ...] = (
+    "reason",
+    "trade",
+    "timestamp",
+    "expires_at",
+    "ctrl_id",
+    "ftra_result",
+)
+_REDACTED_DEFER_KEYS: frozenset[str] = frozenset(
+    {"deferred_id", "defer_id", "deferred_ids", "deferred_step_ids"}
+)
+
+
+def _validate_resume_checkpoint(snapshot: Any, asserted_user_id: str | None) -> str:
+    """Validate that ``snapshot`` exists, carries a bound principal owner, and has a pending interrupt."""
+    if snapshot is None or not snapshot.values:
+        raise HTTPException(status_code=404, detail="Thread checkpoint not found")
+    owner = (
+        snapshot.values.get("user_id") if isinstance(snapshot.values, Mapping) else None
+    )
+    if not isinstance(owner, str) or not owner.strip():
+        raise HTTPException(
+            status_code=403, detail="Checkpoint has no bound principal owner"
+        )
+    owner = owner.strip()
+    if asserted_user_id is not None and asserted_user_id != owner:
+        raise HTTPException(
+            status_code=403, detail="user_id does not match thread owner"
+        )
+    interrupt_payloads = [
+        interrupt_obj
+        for task in (snapshot.tasks or [])
+        for interrupt_obj in (getattr(task, "interrupts", None) or [])
+    ]
+    if not snapshot.next or not interrupt_payloads:
+        raise HTTPException(
+            status_code=409, detail="Thread has no pending approval interrupt"
+        )
+    return owner
+
+
+@app.post("/agent/resume", response_model=QueryResponse)
+async def resume_agent(  # type: ignore[no-untyped-def]
+    req: AgentResumeRequest,
+    request: Request,
+    _auth: CallerCredentialKind = Depends(require_service_api_key),
+):
+    """Resume a HITL-interrupted advisor thread after compliance-bridge escalation.
+
+    Service-only (:func:`require_service_api_key`): end-user OIDC JWTs are never
+    accepted as Bearer credentials on this route. Verifies checkpoint existence,
+    non-empty principal ownership, optional ``user_id`` / ``X-CAGE-User-Token``
+    match, reserved-prefix thread ownership, and a live pending interrupt before
+    invoking ``Command(resume=...)``.
+    """
+    import asyncio as _asyncio
+
+    graph = request.app.state.graph
+    try:
+        snapshot = await graph.aget_state(
+            {"configurable": {"thread_id": req.thread_id}}
+        )
+        owner = _validate_resume_checkpoint(snapshot, req.user_id)
+        user_tok = _extract_user_oidc_token(request)
+        verified_principal = False
+        if user_tok is not None:
+            verified_identity = verify_user_oidc_token(user_tok)
+            if verified_identity.user_id != owner:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Authenticated principal does not match thread owner",
+                )
+            verified_principal = True
+        await require_thread_owner(graph, req.thread_id, owner)
+    except HTTPException:
+        raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except CheckpointDurabilityError as exc:
+        logger.error(
+            "Checkpoint store unavailable while preparing thread resume: %s", exc
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "checkpoint_store_unavailable", "detail": str(exc)},
+        ) from exc
+
+    token = user_context.set(owner)
+    verified_token = principal_verified_context.set(verified_principal)
+    try:
+        current_span = trace.get_current_span()
+        trace_id = None
+        if current_span and current_span.is_recording():
+            current_span.set_attribute(
+                SPAN_ATTR_CAGE_PRINCIPAL_VERIFIED, verified_principal
+            )
+            if not req.thread_id.startswith(ADVISOR_DEFAULT_THREAD_PREFIX):
+                current_span.set_attribute(SPAN_ATTR_THREAD_ID, req.thread_id)
+            current_span.set_attribute(OBSERVATION_TYPE, "generation")
+            current_span.set_attribute("gen_ai.operation.name", "resume")
+            ctx = current_span.get_span_context()
+            if ctx.trace_flags.sampled:
+                trace_id = f"{ctx.trace_id:032x}"
+
+        invoke_config = _build_invoke_config(graph, req.thread_id)
+        resume_payload = req.model_dump(
+            exclude={"thread_id", "user_id"}, exclude_none=True
+        )
+        _GRAPH_TIMEOUT_SECONDS = float(os.environ.get("GRAPH_TIMEOUT_SECONDS", "240"))
+        try:
+            res = await _asyncio.wait_for(
+                graph.ainvoke(Command(resume=resume_payload), invoke_config),
+                timeout=_GRAPH_TIMEOUT_SECONDS,
+            )
+        except _asyncio.TimeoutError:
+            logger.error(
+                "graph.ainvoke resume exceeded %.0fs deadline for thread %r",
+                _GRAPH_TIMEOUT_SECONDS,
+                req.thread_id,
+            )
+            raise HTTPException(
+                status_code=504,
+                detail=(
+                    f"The governance engine did not respond within "
+                    f"{int(_GRAPH_TIMEOUT_SECONDS)} seconds while resuming the thread."
+                ),
+            )
+
+        final_response_text = _extract_final_response_text(res)
+        if current_span and current_span.is_recording():
+            current_span.set_attribute(
+                SPAN_ATTR_CONTENT_OUTPUT_LENGTH, len(final_response_text)
+            )
+        return {"response": final_response_text, "trace_id": trace_id}
+    except HTTPException:
+        raise
+    except CheckpointDurabilityError as exc:
+        logger.error("Checkpoint store unavailable during thread resume: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "checkpoint_store_unavailable", "detail": str(exc)},
+        ) from exc
+    except Exception as exc:
+        logger.error("Error resuming agent graph: %s", exc)
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        principal_verified_context.reset(verified_token)
+        user_context.reset(token)
+
+
+def _without_deferred_ids(value: Any) -> Any:
+    """Return ``value`` with every nested ``deferred_id`` / ``defer_id`` key removed."""
+    if isinstance(value, Mapping):
+        return {
+            key: _without_deferred_ids(item)
+            for key, item in value.items()
+            if key not in _REDACTED_DEFER_KEYS
+        }
+    if isinstance(value, list):
+        return [_without_deferred_ids(item) for item in value]
+    return value
+
+
+def _pending_approval_view(payload: Any) -> dict[str, Any]:
+    """The part of an approval interrupt payload its owner may see."""
+    if not isinstance(payload, Mapping):
+        return {}
+    return {
+        field: _without_deferred_ids(payload[field])
+        for field in _PENDING_APPROVAL_FIELDS
+        if field in payload
+    }
+
 
 @app.get("/v1/approvals/pending")
 async def list_pending_approvals(  # type: ignore[no-untyped-def]
     request: Request,
-    _auth: str = Depends(require_api_key),
+    user_id: str = Query(
+        min_length=1,
+        max_length=PRINCIPAL_MAX_LEN,
+        pattern=PRINCIPAL_PATTERN,
+        description="End-user principal whose pending approvals are listed.",
+    ),
+    _auth: CallerCredentialKind = Depends(require_service_api_key),
 ):
     """
-    List all graph threads currently interrupted and awaiting human approval.
+    List one end user's graph threads that are interrupted awaiting human approval.
+
+    Service-only: the caller authenticates with ``CAGE_API_KEY``
+    (:func:`require_service_api_key`), never with an end-user token. The
+    listing is scoped to the end-user principal the service acts for, resolved
+    as ``POST /agent/query`` resolves it (:func:`resolve_request_principal`):
+    in an enforcing posture that is a verified ``X-CAGE-User-Token`` whose
+    subject must equal ``user_id``. Only threads whose checkpoint ``user_id``
+    is that principal are listed, and no entry carries the gateway
+    ``deferred_id``. Reviewers find and approve deferrals at the compliance
+    bridge (``GET /v1/defer/pending``).
 
     Iterates over stored checkpoints via the graph's checkpointer and filters
     for threads whose state snapshot has a non-empty ``next`` step AND contains
-    interrupt payloads.
+    interrupt payloads. Every snapshot is read, including other principals',
+    so a checkpoint store failure is never reported as an empty listing.
 
     Returns:
         {"pending": [{"thread_id": str, "interrupt_payload": dict, "interrupted_at": str}, ...]}
     """
+    principal = resolve_request_principal(request, user_id)
     graph = request.app.state.graph
     checkpointer = graph.checkpointer
 
@@ -556,6 +815,13 @@ async def list_pending_approvals(  # type: ignore[no-untyped-def]
 
             if snapshot is None:
                 continue
+            owner = (
+                snapshot.values.get("user_id")
+                if isinstance(snapshot.values, Mapping)
+                else None
+            )
+            if owner != principal.user_id:
+                continue
 
             # Filter: must be interrupted (has next step) with interrupt payloads
             interrupt_payloads = [
@@ -568,9 +834,9 @@ async def list_pending_approvals(  # type: ignore[no-untyped-def]
                 pending.append(
                     {
                         "thread_id": thread_id,
-                        "interrupt_payload": interrupt_payloads[0].value
-                        if hasattr(interrupt_payloads[0], "value")
-                        else str(interrupt_payloads[0]),
+                        "interrupt_payload": _pending_approval_view(
+                            getattr(interrupt_payloads[0], "value", None)
+                        ),
                         "interrupted_at": (
                             checkpoint_tuple.checkpoint.get("ts", "")
                             if checkpoint_tuple.checkpoint
@@ -667,9 +933,12 @@ def _submit_kfp_run(pipeline_id: str, trigger_reason: str, trace_ids: list) -> d
 @app.post("/v1/refinement/trigger")
 async def trigger_refinement(  # type: ignore[no-untyped-def]
     req: RefinementTriggerRequest,
-    _auth: str = Depends(require_api_key),
+    _auth: CallerCredentialKind = Depends(require_service_api_key),
 ):
     """Trigger the Green-Stack KFP refinement pipeline.
+
+    Service-only (:func:`require_service_api_key`): refinement is an operator
+    function, so an end-user OIDC JWT is never accepted here.
 
     Accepts a JSON body with ``pipeline_id``, ``trigger_reason``, and an
     optional list of ``trace_ids`` that motivated this refinement run.
@@ -759,9 +1028,14 @@ _last_refinement_triggered_at: float = -1e9
 @app.post("/v1/webhooks/langfuse")
 async def langfuse_webhook(  # type: ignore[no-untyped-def]
     req: LangfuseWebhookEvent,
-    _auth: str = Depends(require_api_key),
+    _auth: CallerCredentialKind = Depends(require_service_api_key),
 ):
     """Receive Langfuse outgoing webhook events and trigger KFP refinement.
+
+    Service-only (:func:`require_service_api_key`): the webhook sender
+    authenticates with ``Authorization: Bearer <CAGE_API_KEY>``, and an
+    end-user OIDC JWT is never accepted, so no end user can submit a score
+    event or arm the cooldown below.
 
     Configure in the Langfuse UI under **Settings → Webhooks** with:
       - URL: ``https://<governed-financial-advisor>/v1/webhooks/langfuse``

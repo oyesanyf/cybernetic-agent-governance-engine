@@ -52,11 +52,17 @@ from src.cage_finance.stpa import uca_rules
 from src.cage_finance.tools.tool_provider import execute_trade_action
 from src.gateway.governance import jwks as jwks_mod
 from src.gateway.governance import kms_signer as kms_signer_mod
+from src.gateway.governance.commit_outcome import (
+    CommitOutcome,
+    CommitStatus,
+    sign_commit_outcome_wire,
+)
 from src.gateway.governance.contracts import NormBinding
 from src.gateway.governance.defer_queue import DeferQueue, DeferReason
 from src.gateway.governance.ftra import classifier as ftra_classifier_mod
 from src.gateway.governance.ftra.classifier import registry_digest
 from src.gateway.governance.governance_envelope import GovernanceEnvelopeBuilder
+from src.gateway.governance.governor.errors import GovernanceInfrastructureError
 from src.gateway.governance.governor.governor import SymbolicGovernor
 from src.gateway.governance.governor.stages.warrant import WarrantStage
 from src.gateway.governance.jwks import JWKSet, pem_to_jwk
@@ -65,15 +71,15 @@ from src.gateway.governance.seams.ground_truth import FaultMode
 from src.gateway.governance.warrant.cache import WarrantCache
 from src.gateway.server.governance_middleware import governance_app
 from src.gateway.server.workload_identity import CLIENT_IDENTITY_HEADER, _serving
-from src.governed_financial_advisor.graph.governance.tool_guard import (
-    gateway_tool_guard,
-)
 from src.governed_financial_advisor.graph.graph import _build_workflow
 from src.governed_financial_advisor.graph.nodes.defer_node import defer_node
 from src.governed_financial_advisor.graph.nodes.safety_node import (
     MAX_CONSECUTIVE_DENIALS,
     route_safety,
     safety_check_node,
+)
+from src.governed_financial_advisor.graph.subgraphs.governed_trader_graph import (
+    guarded_tool_executor_node,
 )
 from src.governed_financial_advisor.infrastructure.gateway_client import GatewayClient
 from tests.fixtures.governor import (
@@ -153,38 +159,65 @@ def _tool_call(side: str = "buy", **extra: Any) -> dict[str, Any]:
     }
 
 
-def _trader(gateway: Gateway, results: list[str]) -> Any:
-    """The governed trader: the trade tool's committing run, per tool call.
+class _PreviewAndExecuteTransport(httpx.AsyncBaseTransport):
+    """Routes preview/JWKS calls to ``gw.http`` and ``/tools/execute`` to ``execute_trade_action``."""
 
-    The live node calls the tool over MCP; arguments the tool does not accept
-    are rejected there, so they are dropped here too. The MCP request carries
-    the advisor's verified identity (WorkloadIdentityMiddleware).
-    """
+    def __init__(self, gateway: Gateway, results: list[CommitOutcome]) -> None:
+        self._gateway = gateway
+        self._results = results
 
-    async def node(state: dict[str, Any]) -> dict[str, Any]:
-        messages = []
-        for call in state["messages"][-1].tool_calls:
-            kwargs = {k: v for k, v in call["args"].items() if k in _TOOL_KWARGS}
-            with _serving(ADVISOR):
-                result = await execute_trade_action(
-                    **kwargs,
-                    deferred_id=state.get("deferred_id"),
-                    governor=gateway.governor,
-                )
-            results.append(result)
-            messages.append(ToolMessage(content=result, tool_call_id=call["id"]))
-        return {"messages": messages}
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path != "/tools/execute":
+            return await self._gateway.http.request(
+                request.method,
+                request.url.raw_path.decode("ascii"),
+                content=request.content if request.method == "POST" else None,
+                headers=dict(request.headers),
+            )
+        sent = json.loads(request.content)
+        params = sent.get("params") or {}
+        kwargs = {k: v for k, v in params.items() if k in _TOOL_KWARGS}
+        with _serving(ADVISOR):
+            result = await execute_trade_action(
+                **kwargs,
+                governor=self._gateway.governor,
+            )
+        self._results.append(result)
+        signed_wire = await sign_commit_outcome_wire(
+            result,
+            tool_name=str(sent.get("tool_name") or ""),
+            idempotency_key=params.get("idempotency_key"),
+        )
+        return httpx.Response(
+            200,
+            json={
+                "status": "SUCCESS",
+                "output": result.message,
+                "outcome": signed_wire,
+            },
+        )
 
-    return node
 
-
-async def _run_trader(gateway: Gateway, call: dict[str, Any]) -> tuple[dict, list[str]]:
-    results: list[str] = []
-    guarded = gateway_tool_guard("execute_trade", approvable=True)(
-        _trader(gateway, results)
+async def _run_trader(
+    gateway: Gateway, call: dict[str, Any]
+) -> tuple[dict, list[CommitOutcome]]:
+    results: list[CommitOutcome] = []
+    client = GatewayClient()
+    saved_http = client._http
+    client._http = httpx.AsyncClient(
+        transport=_PreviewAndExecuteTransport(gateway, results),
+        base_url="http://gateway.test",
     )
-    out = await guarded({"messages": [AIMessage(content="", tool_calls=[call])]})
-    return out, results
+    try:
+        cmd = await guarded_tool_executor_node(
+            {"messages": [AIMessage(content="", tool_calls=[call])]}
+        )
+        return dict(cmd.update or {}), results
+    finally:
+        await client.sdk_client()
+        await client._http.aclose()
+        client._http = saved_http
 
 
 def _refused_codes(gateway: Gateway) -> str:
@@ -208,7 +241,8 @@ async def test_normal_buy_clears_both_previews_and_executes_once(
     out, results = await _run_trader(advisor, _tool_call())
 
     assert out["governance_status"] != "DENIED", out
-    assert len(results) == 1 and results[0].startswith("EXECUTED"), results
+    assert len(results) == 1, results
+    assert results[0].status is CommitStatus.EXECUTED, results
     advisor.actuate.assert_awaited_once()
     advisor.refusals.assert_not_awaited()
 
@@ -221,7 +255,8 @@ async def test_normal_sell_clears_both_previews_and_executes_once(
 
     out, results = await _run_trader(advisor, _tool_call(side="sell"))
 
-    assert len(results) == 1 and results[0].startswith("EXECUTED"), (out, results)
+    assert len(results) == 1, (out, results)
+    assert results[0].status is CommitStatus.EXECUTED, (out, results)
     advisor.actuate.assert_awaited_once()
 
 
@@ -239,7 +274,8 @@ async def test_out_of_limit_caller_inputs_do_not_refuse_the_preview(
 
     out, results = await _run_trader(advisor, call)
 
-    assert len(results) == 1 and results[0].startswith("EXECUTED"), (out, results)
+    assert len(results) == 1, (out, results)
+    assert results[0].status is CommitStatus.EXECUTED, (out, results)
     advisor.refusals.assert_not_awaited()
 
 
@@ -306,25 +342,66 @@ async def _assert_refused_everywhere(
             side=side,
             governor=gateway.governor,
         )
-    assert result.startswith("BLOCKED"), result
+    assert result.status is CommitStatus.REFUSED, result
     assert codes[0] in _refused_codes(gateway)
     gateway.actuate.assert_not_awaited()
     assert await gateway.seal_redis.dbsize() == 0
 
 
-@pytest.mark.parametrize("fault", [FaultMode.TIMEOUT, FaultMode.STALE_TIMESTAMP])
-async def test_market_feed_fault_refuses_with_uca_2(
-    advisor: Gateway, region: str, fault: FaultMode
+async def _assert_unavailable_everywhere(
+    gateway: Gateway, expected_dependency: str, side: str = "buy"
 ) -> None:
-    advisor.market_feed.inject_fault(fault)
+    safety = await safety_check_node({"execution_plan_output": _plan(side=side)})
+    assert safety["safety_status"] == "GATEWAY_ERROR", safety
+    assert safety["consecutive_denials"] == 0
+    assert safety["last_violation"]["audit_id"] is None
+    gateway.refusals.assert_not_awaited()
+
+    with _serving(ADVISOR), pytest.raises(GovernanceInfrastructureError) as exc_info:
+        await execute_trade_action(
+            "AAPL",
+            500.0,
+            "USD",
+            0.99,
+            str(uuid.uuid4()),
+            side=side,
+            governor=gateway.governor,
+        )
+    assert exc_info.value.error_code == "server_input_unavailable"
+    assert exc_info.value.dependency == expected_dependency
+    assert exc_info.value.receipt is None
+    gateway.refusals.assert_not_awaited()
+    gateway.actuate.assert_not_awaited()
+    assert await gateway.seal_redis.dbsize() == 0
+
+
+async def test_market_feed_stale_timestamp_refuses_with_uca_2(
+    advisor: Gateway, region: str
+) -> None:
+    advisor.market_feed.inject_fault(FaultMode.STALE_TIMESTAMP)
     await _assert_refused_everywhere(advisor, (_UCA_2,))
 
 
-async def test_nav_fault_refuses_a_buy_with_uca_5(
+@pytest.mark.parametrize("fault", [FaultMode.TIMEOUT, FaultMode.CONNECTION_ERROR])
+async def test_market_feed_outage_blocks_on_infrastructure(
+    advisor: Gateway, region: str, fault: FaultMode
+) -> None:
+    advisor.market_feed.inject_fault(fault)
+    await _assert_unavailable_everywhere(advisor, "market_data")
+
+
+async def test_nav_invalid_reading_refuses_a_buy_with_uca_5(
+    advisor: Gateway, region: str
+) -> None:
+    advisor.nav_source.inject_fault(FaultMode.NAN_VALUE)
+    await _assert_refused_everywhere(advisor, (_UCA_5,))
+
+
+async def test_nav_outage_blocks_a_buy_on_infrastructure(
     advisor: Gateway, region: str
 ) -> None:
     advisor.nav_source.inject_fault(FaultMode.CONNECTION_ERROR)
-    await _assert_refused_everywhere(advisor, (_UCA_5,))
+    await _assert_unavailable_everywhere(advisor, "portfolio_nav")
 
 
 async def test_nav_fault_refuses_a_sell_with_uca_5_and_uca_13(
@@ -413,7 +490,16 @@ class _AsymmetricTestSigner:
 
 def _install_es256_signer(monkeypatch: pytest.MonkeyPatch) -> _AsymmetricTestSigner:
     signer = _AsymmetricTestSigner()
+    existing = jwks_mod._global_jwks
+    if existing is not None:
+        pem_bytes = signer._private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        existing.add_key(pem_bytes, kid=signer.kid)
+        signer.jwks = existing
     monkeypatch.setattr(kms_signer_mod, "get_governance_signer", lambda: signer)
+    monkeypatch.setattr(jwks_mod, "_global_jwks", signer.jwks)
     monkeypatch.setattr(jwks_mod, "get_jwks", lambda: signer.jwks)
     return signer
 

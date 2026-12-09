@@ -36,10 +36,14 @@ variables {
 
   cage_env                     = "staging"
   evidence_cold_store_location = "us-central1"
-  trusted_operator_identities  = ["risk-officer-1@cage.example", "risk-officer-2@cage.example"]
-  operator_oidc_issuer         = "https://idp.cage.example"
+  alert_channel                = "pubsub"
+  alert_pubsub_topic           = "projects/hitl-test-project/topics/cage-alerts"
+  trusted_operator_identities  = ["risk-officer-1@hitl-test.internal", "risk-officer-2@hitl-test.internal"]
+  operator_oidc_issuer         = "https://idp.hitl-test.internal"
   operator_oidc_audience       = "cage-compliance-bridge"
-  operator_jwks_uri            = "https://idp.cage.example/.well-known/jwks.json"
+  operator_jwks_uri            = "https://idp.hitl-test.internal/.well-known/jwks.json"
+  webauthn_rp_id               = "console.hitl-test.internal"
+  webauthn_allowed_origins     = ["https://console.hitl-test.internal"]
 }
 
 run "enforcing_valid_human_operator_identities_plans" {
@@ -62,6 +66,42 @@ run "enforcing_empty_operator_identities_is_refused" {
 
   variables {
     trusted_operator_identities = []
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "enforcing_example_operator_identity_is_refused" {
+  command = plan
+
+  variables {
+    trusted_operator_identities = ["risk-officer-1@example.com"]
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "enforcing_example_oidc_issuer_is_refused" {
+  command = plan
+
+  variables {
+    operator_oidc_issuer = "https://idp.cage.example"
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "enforcing_example_webauthn_rp_id_is_refused" {
+  command = plan
+
+  variables {
+    webauthn_rp_id = "console.cage.example"
   }
 
   expect_failures = [
@@ -97,11 +137,49 @@ run "enforcing_linkerd_workload_operator_identity_is_refused" {
   ]
 }
 
+run "enforcing_gserviceaccount_operator_identity_is_refused" {
+  command = plan
+
+  variables {
+    trusted_operator_identities = [
+      "cage-deployer@proj-123.iam.gserviceaccount.com",
+    ]
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
 run "enforcing_non_https_operator_jwks_uri_is_refused" {
   command = plan
 
   variables {
-    operator_jwks_uri = "http://idp.cage.example/.well-known/jwks.json"
+    operator_jwks_uri = "http://idp.hitl-test.internal/.well-known/jwks.json"
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "enforcing_empty_operator_oidc_audience_is_refused" {
+  command = plan
+
+  variables {
+    operator_oidc_audience = ""
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "enforcing_whitespace_operator_oidc_audience_is_refused" {
+  command = plan
+
+  variables {
+    operator_oidc_audience = "   "
   }
 
   expect_failures = [
@@ -116,7 +194,10 @@ run "development_posture_allows_empty_operator_identities" {
     cage_env                    = "development"
     trusted_operator_identities = []
     operator_oidc_issuer        = ""
+    operator_oidc_audience      = ""
     operator_jwks_uri           = ""
+    webauthn_rp_id              = ""
+    webauthn_allowed_origins    = []
   }
 
   assert {
@@ -168,6 +249,104 @@ run "prod_refuses_operator_jwks_json" {
   ]
 }
 
+run "staging_allow_uncommissioned_webauthn_plans_when_empty_and_oidc_valid" {
+  command = plan
+
+  variables {
+    allow_uncommissioned_webauthn = true
+    webauthn_rp_id                = ""
+    webauthn_allowed_origins      = []
+  }
+
+  assert {
+    condition     = kubernetes_deployment.compliance_bridge.metadata[0].name == "compliance-bridge"
+    error_message = "staging must plan cleanly when allow_uncommissioned_webauthn=true, both WebAuthn inputs are empty, and all four OIDC inputs are valid"
+  }
+}
+
+run "staging_allow_uncommissioned_webauthn_still_refuses_empty_oidc_issuer" {
+  command = plan
+
+  variables {
+    allow_uncommissioned_webauthn = true
+    webauthn_rp_id                = ""
+    webauthn_allowed_origins      = []
+    operator_oidc_issuer          = ""
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "staging_allow_uncommissioned_webauthn_refuses_example_webauthn_rp_id" {
+  command = plan
+
+  variables {
+    allow_uncommissioned_webauthn = true
+    webauthn_rp_id                = "console.cage.example"
+    webauthn_allowed_origins      = []
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "staging_allow_uncommissioned_webauthn_refuses_non_empty_webauthn_values" {
+  command = plan
+
+  variables {
+    allow_uncommissioned_webauthn = true
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "prod_refuses_allow_uncommissioned_webauthn" {
+  command = plan
+
+  variables {
+    cage_env                      = "prod"
+    allow_uncommissioned_webauthn = true
+    webauthn_rp_id                = ""
+    webauthn_allowed_origins      = []
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "staging_allows_shared_gcloud_sdk_audience" {
+  command = plan
+
+  variables {
+    cage_env               = "staging"
+    operator_oidc_audience = "32555940559.apps.googleusercontent.com"
+  }
+
+  assert {
+    condition     = kubernetes_deployment.compliance_bridge.metadata[0].name == "compliance-bridge"
+    error_message = "staging may opt into the shared public gcloud CLI client ID (documented in POAM-2026-275)"
+  }
+}
+
+run "prod_refuses_shared_gcloud_sdk_audience" {
+  command = plan
+
+  variables {
+    cage_env               = "prod"
+    operator_oidc_audience = "32555940559.apps.googleusercontent.com"
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
 run "enforcing_empty_cold_store_location_is_refused" {
   command = plan
 
@@ -179,4 +358,84 @@ run "enforcing_empty_cold_store_location_is_refused" {
     kubernetes_deployment.compliance_bridge,
   ]
 }
+
+run "enforcing_console_alert_channel_is_refused" {
+  command = plan
+
+  variables {
+    alert_channel = "console"
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "enforcing_pubsub_without_topic_is_refused" {
+  command = plan
+
+  variables {
+    alert_channel      = "pubsub"
+    alert_pubsub_topic = ""
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "enforcing_webhook_without_configured_secret_is_refused" {
+  command = plan
+
+  variables {
+    alert_channel            = "webhook"
+    alert_webhook_configured = false
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "enforcing_pagerduty_without_routing_key_is_refused" {
+  command = plan
+
+  variables {
+    alert_channel                    = "pagerduty"
+    pagerduty_routing_key_configured = false
+  }
+
+  expect_failures = [
+    kubernetes_deployment.compliance_bridge,
+  ]
+}
+
+run "compliance_bridge_defaults_redis_url_to_evidence_stream_redis_url" {
+  command = plan
+
+  assert {
+    condition = anytrue([
+      for e in kubernetes_deployment.compliance_bridge.spec[0].template[0].spec[0].container[0].env :
+      e.name == "REDIS_URL" && e.value == "rediss://10.10.0.5:6379"
+    ])
+    error_message = "compliance-bridge must fall back REDIS_URL to var.evidence_stream_redis_url when var.redis_url is unset (POAM-2026-286)"
+  }
+}
+
+run "compliance_bridge_honors_explicit_redis_url" {
+  command = plan
+
+  variables {
+    redis_url = "redis://10.20.0.5:6379"
+  }
+
+  assert {
+    condition = anytrue([
+      for e in kubernetes_deployment.compliance_bridge.spec[0].template[0].spec[0].container[0].env :
+      e.name == "REDIS_URL" && e.value == "redis://10.20.0.5:6379"
+    ])
+    error_message = "compliance-bridge must inject explicit var.redis_url into REDIS_URL (POAM-2026-286)"
+  }
+}
+
 

@@ -364,21 +364,23 @@ Main LangGraph agent query. Requires `X-API-Key` header. 240-second timeout.
 
 ---
 
-#### `POST /v1/approvals/{thread_id}/resume`
+#### `POST /agent/resume`
 
-Resume a LangGraph thread paused at a HITL interrupt. Requires `X-API-Key`
-header. Uses LangGraph `Command` pattern to inject the approval decision.
+Resume a LangGraph thread paused at a HITL interrupt (`thread_id` in JSON body). Requires `X-API-Key`
+header. Uses LangGraph `Command(resume=...)` pattern to inject the approval decision (replaces legacy `POST /v1/approvals/{thread_id}/resume`).
 
-**Path params:** `thread_id` — LangGraph thread UUID
-
-**Request body** (`ApprovalResumeRequest`):
+**Request body** (`ResumeRequest`):
 ```json
 {
-  "approved": true,
-  "reviewer": "compliance-officer@example.com",
-  "rationale": "Trade within risk parameters",
-  "comment": "Approved after manual review",
-  "max_slippage_pct": 0.5
+  "thread_id": "thread-uuid",
+  "user_id": "trader-alice",
+  "decision": {
+    "approved": true,
+    "reviewer": "compliance-officer@example.com",
+    "rationale": "Trade within risk parameters",
+    "comment": "Approved after manual review",
+    "max_slippage_pct": 0.5
+  }
 }
 ```
 
@@ -763,9 +765,13 @@ the compliance bridge `POST /v1/defer/{defer_id}/escalate` (operator identity
 required). There is no `/governance/revalidate-post-hitl` endpoint.
 
 APPROVED `POST /governance/validate-action` responses carry a signed
-governance envelope. The governor's KMS-signed routing seal
-(`src/gateway/governance/routing_seal.py`) is a separate mechanism and is not
-a caller credential.
+governance envelope. Its `subject.action_hash` binds the submitted params
+(the client recomputes it); HTTP `200` envelopes also carry
+`subject.evaluated_action_hash`, an audit binding over the server-bound params
+the stages evaluated, which the client cannot recompute. The governor's
+KMS-signed routing seal (`src/gateway/governance/routing_seal.py`) is a
+separate mechanism and is not a caller credential: the committing run returns
+it inside the gateway with the evaluated params it commits to.
 
 ---
 
@@ -783,21 +789,17 @@ Required on:
 
 ---
 
-### `X-API-Key` (Governed Financial Advisor)
+### `Authorization: Bearer <token>` (Governed Financial Advisor)
 
-Validated by [`infrastructure/auth.py`](../src/governed_financial_advisor/infrastructure/auth.py).
-
-Required on:
-- `POST /agent/query`
-- `POST /v1/approvals/{thread_id}/resume`
-- `POST /v1/nemo/approve-refinement/{proposal_id}`
-- `POST /tools/execute`
+Validated by [`infrastructure/auth.py`](../src/governed_financial_advisor/infrastructure/auth.py):
+- `require_api_key_or_user_token()` on `POST /agent/query` (`CAGE_API_KEY` or verified end-user OIDC JWT)
+- `require_service_api_key()` on `GET /v1/approvals/pending`, `POST /v1/refinement/trigger`, and `POST /v1/webhooks/langfuse` (`CAGE_API_KEY` only; end-user OIDC JWTs are refused)
 
 ---
 
 ### Secret Hygiene Rules
 
-Per `.roo/rules-code/01-code-standards.md`:
+Per [`AGENTS.md`](../AGENTS.md#secret-hygiene) and [`.agents/rules/security.md`](../.agents/rules/security.md):
 
 - Never embed secrets in source files
 - Kubernetes manifests must use `secretKeyRef` or `secretRef`
@@ -827,7 +829,7 @@ Notice 655.
 #### `POST /v1/webhooks/langfuse`
 
 Langfuse webhook receiver — triggers refinement pipeline when safety metrics
-breach thresholds.
+breach thresholds. Requires `Authorization: Bearer <CAGE_API_KEY>` (`require_service_api_key`).
 
 **Request body** (`LangfuseWebhookEvent`):
 ```json
@@ -849,61 +851,7 @@ breach thresholds.
 
 ---
 
-### 3.2 Tools Router — [`src/governed_financial_advisor/tools/api.py`](../src/governed_financial_advisor/tools/api.py)
-
-Mounted at `/tools`. All endpoints require `X-API-Key` header.
-
-#### `POST /tools/execute`
-
-Execute a named tool. The advisor holds no governor, signing key, or
-actuator: `simulate_governance_check`, `evaluate_policy` and `execute_trade`
-are forwarded to the gateway's `POST /tools/execute` through
-`GatewayClient.execute_tool()`. `execute_trade` validates the params as a
-`TradeOrder` and calls the gateway's `execute_trade_action` tool, which runs
-the governor and dispatches through the `ActuatorRegistry`. A gateway tool
-error is returned as an error, never as `SUCCESS`.
-
-**Request body** (`ToolExecutionRequest`):
-```json
-{
-  "tool_name": "execute_trade",
-  "params": {
-    "symbol": "AAPL",
-    "amount": 5000.0,
-    "currency": "USD",
-    "confidence": 0.91
-  }
-}
-```
-
-The request names no trader: the gateway binds `trader_role` (which sets the
-trade's OPA limits) and `trader_id` from the caller's verified workload
-identity.
-
-**Supported `tool_name` values:**
-
-| Tool name | Description | Governance |
-|---|---|---|
-| `check_market_status` | Market data lookup | None |
-| `get_market_sentiment` | Sentiment analysis | None |
-| `simulate_governance_check` | Dry-run governance sim; `verdict` is a `GovernanceDecision` value | Forwarded to gateway |
-| `trigger_safety_intervention` | Lock system | None |
-| `verify_content_safety` | NeMo content check | None |
-| `evaluate_policy` | OPA Rego evaluation | Forwarded to gateway |
-| `execute_trade` | Governed trade execution | Gateway `execute_trade_action`: full governor, seal verify-and-consume, `ActuatorRegistry` dispatch |
-
-**Response 200 OK:**
-```json
-{
-  "status": "SUCCESS",
-  "output": "string",
-  "trace_id": "otel-trace-id"
-}
-```
-
----
-
-### 3.3 Demo Router — [`demo/router.py`](../src/governed_financial_advisor/demo/router.py)
+### 3.2 Demo Router — [`demo/router.py`](../src/governed_financial_advisor/demo/router.py)
 
 Mounted at `/demo`. **Dev environment only** — returns 404 in production.
 
@@ -995,7 +943,7 @@ adapter directory.
 | `provider_06` | `NormativeProvider` | Synchronous agent integrity verifier (`1-alpha`, HTTP) |
 | `provider_07` | `NormativeProvider` | Synchronous Bayesian causal suitability oracle (`POST /infer`, `GET /baseline/{region}`, `POST /evidence-chain/{thread_id}`) |
 | `provider_08` | `NormativeProvider` | Synchronous FRIA gate, regional baseline fetch, & Sigstore Rekor evidence custody (HTTPS) |
-| `provider_09` | `EstateProvider` | Infrastructure estate dependency graph snapshot & reconciliation seam (`seams/estate.py`) |
+| `provider_09` | `EstateProvider` | Infrastructure estate dependency graph snapshot & reconciliation seam ([`src/gateway/governance/seams/estate.py`](../src/gateway/governance/seams/estate.py)) |
 | `actuator_01` | `ExecutionActuator` | Downstream mTLS execution actuator with JCS envelope & quorum signatures |
 | `actuator_02` | `ExecutionActuator` + `PolicyAdvisorBridge` | Dynamic sandbox supervisor over mTLS + OCSF telemetry ingestor |
 | `actuator_03` | `QuarantineActuator` + `ExecutionActuator` | Out-of-band DPU hardware quarantine (`POST /v1/dpu/quarantine` over mTLS) |
@@ -1081,7 +1029,7 @@ says `ALLOW`, yet still fails closed. `authority_state_version` is nullable.
 | Governed Financial Advisor | `GET` | `/` | Service root |
 | Governed Financial Advisor | `GET` | `/health` | Service health probe |
 | Governed Financial Advisor | `POST` | `/agent/query` | Main LangGraph agent query |
-| Governed Financial Advisor | `POST` | `/v1/approvals/{thread_id}/resume` | Resume HITL-interrupted thread |
+| Governed Financial Advisor | `POST` | `/agent/resume` | Resume HITL-interrupted thread (`Command(resume=...)`) |
 | Governed Financial Advisor | `GET` | `/v1/approvals/pending` | List pending HITL approvals |
 | Governed Financial Advisor | `POST` | `/v1/refinement/trigger` | Submit KFP governance refinement run |
 | Governed Financial Advisor | `POST` | `/v1/nemo/propose-refinement` | Stage NeMo refinement proposal |

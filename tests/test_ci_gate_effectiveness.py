@@ -14,7 +14,7 @@
 
 """Meta-check regression suite ensuring every CI and Makefile gate actually enforces.
 
-Covers all 21 workflows in ``.github/workflows/*.yml`` (20 gate workflows + 1 release
+Covers all 23 workflows in ``.github/workflows/*.yml`` (22 gate workflows + 1 release
 workflow ``publish-client-sdk.yml``) plus ``Makefile`` and ``scripts/staging_lifecycle.sh``:
 
 1. Complete workflow inventory & classification (fails if a new workflow is added
@@ -46,6 +46,7 @@ import yaml
 
 from scripts import (
     check_ai600_lula_manifests,
+    check_command_payload_hygiene,
     check_doc_references,
     check_domain_literals,
     check_import_boundaries,
@@ -73,7 +74,7 @@ MAKEFILE_PATH = REPO_ROOT / "Makefile"
 GITLEAKS_TOML_PATH = REPO_ROOT / ".gitleaks.toml"
 STAGING_LIFECYCLE_PATH = REPO_ROOT / "scripts" / "staging_lifecycle.sh"
 
-# Complete classification of all 21 workflows in .github/workflows/
+# Complete classification of all 24 workflows in .github/workflows/
 NON_GATE_WORKFLOWS: frozenset[str] = frozenset(
     {
         "publish-client-sdk.yml",  # Tag/manual release workflow building & pushing cage-client wheel/GHCR package
@@ -82,16 +83,28 @@ NON_GATE_WORKFLOWS: frozenset[str] = frozenset(
 
 GATE_WORKFLOWS: frozenset[str] = frozenset(
     {
+        # Scheduled independent Cloud Monitoring & notifier Pub/Sub delivery
+        # verification (POAM-2026-230 Property 4); planted-defect tests in
+        # tests/unit/test_verify_alert_delivery.py.
+        "alert-delivery-check.yml",
         "apac-mas-compliance.yml",
         "ci-integration.yml",
         "ci-partner-integration.yml",
         "ci.yml",
+        # Scheduled conformance-v* tag, GitHub Release, and GHCR freshness
+        # reconciler; planted-defect tests in tests/unit/test_reconcile_conformance_release.py.
+        "conformance-release-reconciler.yml",
         "dependency-review.yml",
         "eu-ecb-compliance.yml",
         "license_guard.yml",
         "locust-nightly.yml",
         "lula-validate.yml",
         "lula2-pr-compliance.yml",
+        # Scheduled post-merge main required-check result reconciler
+        # (POAM-2026-171); planted-defect tests in
+        # tests/unit/test_reconcile_main_check_results.py and
+        # tests/test_check_repo_rules.py.
+        "main-result-reconciler.yml",
         "poam-drift.yml",
         "policy_compile.yml",
         "regional-posture.yml",
@@ -159,7 +172,7 @@ def test_workflow_inventory_is_complete_and_classified() -> None:
         "Register new workflows in GATE_WORKFLOWS and add adversarial gate tests."
     )
     assert not missing, f"Classified workflow(s) missing from disk: {missing}"
-    assert len(on_disk) == 21, f"Expected 21 workflows, found {len(on_disk)}"
+    assert len(on_disk) == 24, f"Expected 24 workflows, found {len(on_disk)}"
 
     # Verify publish-client-sdk.yml is genuinely a release workflow, not a disguised test gate
     pub_data = yaml.safe_load(
@@ -581,6 +594,9 @@ def _run_review_bypass_step(
     )
 
 
+@pytest.mark.covers_exempt(
+    reason="non-src-target: executes inline bash steps from .github/workflows/review-bypass-*.yml via subprocess outside --cov=src/ scope"
+)
 def test_gate_review_bypass_steps_fail_closed_on_planted_states(tmp_path: Path) -> None:
     """The review-bypass workflows pass only on an approval or verified records.
 
@@ -1047,7 +1063,7 @@ def test_gate_poam_lula_divergence_catches_planted_uncovered_finding() -> None:
         "| ID | Control | Description | Closed |\n"
         "|---|---|---|---|\n"
         "| POAM-2026-998 | ZZ-99 | Planted uncovered finding with unknown control | 2026-10-30 |\n"
-        "| POAM-2026-999 | SC-4 | Planted closed SC-4 row relying only on control-name match | 2026-10-30 |\n"
+        "| POAM-2026-999 | SC-8 | Planted closed SC-8 row relying only on control-name match | 2026-10-30 |\n"
     )
     rows, parse_errs = check_poam_lula_divergence._parse_primary_poam_text(
         planted_poam, "docs/POAM.md"
@@ -1056,7 +1072,7 @@ def test_gate_poam_lula_divergence_catches_planted_uncovered_finding() -> None:
     assert [r.finding_id for r in rows] == ["POAM-2026-998", "POAM-2026-999"]
     active_lula, lula_errs = check_poam_lula_divergence._load_active_lula_set(REPO_ROOT)
     assert lula_errs == []
-    assert "compliance/lula/lula-validation-sc4.yaml" in active_lula
+    assert "compliance/lula/lula-validation-sc8.yaml" in active_lula
     ci_scripts = check_poam_lula_divergence._ci_referenced_scripts(REPO_ROOT)
     for row in rows:
         errs = check_poam_lula_divergence._audit_check1_read_back_for_row(
@@ -1096,7 +1112,7 @@ def test_gate_locked_yanks_catches_planted_yanked_release(tmp_path: Path) -> Non
 
 
 def test_gate_gitleaks_scans_full_history_and_catches_planted_secret_patterns() -> None:
-    """`security-scan.yml` must scan full git history, and `.gitleaks.toml` custom rules must catch planted secrets."""
+    """`security-scan.yml` must scan full git history, and `.gitleaks.toml` must never blind docs/tests/plans or suppress lines containing placeholder keywords (CIG-03)."""
     sec_scan = (WORKFLOWS_DIR / "security-scan.yml").read_text(encoding="utf-8")
     assert "HEAD~1..HEAD" not in sec_scan, (
         "security-scan.yml must scan full commit history, not `--log-opts HEAD~1..HEAD`"
@@ -1108,36 +1124,129 @@ def test_gate_gitleaks_scans_full_history_and_catches_planted_secret_patterns() 
     rules = {r["id"]: re.compile(r["regex"]) for r in cfg.get("rules", [])}
     assert len(rules) >= 5, "Expected at least 5 custom rules in .gitleaks.toml"
 
-    # Build synthetic secret strings dynamically so no literal secret is stored in source
-    planted_samples = {
-        "cage-langfuse-key": "sk-lf-" + "a1b2c3d4e5f6g7h8i9j0k1",
-        "cage-huggingface-token": "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2",
-        "cage-google-credential": "GOOG" + "1234567890abcdefghij1234",
-        "cage-aws-access-key-id": "AKIA" + "1234567890ABCDEF",
-        "cage-private-key": "-----BEGIN " + "RSA PRIVATE KEY-----",
-    }
-    for rule_id, sample in planted_samples.items():
-        assert rule_id in rules, f"Missing rule {rule_id} in .gitleaks.toml"
-        assert rules[rule_id].search(sample), (
-            f"Rule {rule_id} failed to match planted secret pattern"
+    allowlist = cfg.get("allowlist", {})
+    assert "regexTarget" not in allowlist, (
+        ".gitleaks.toml must omit `regexTarget` so allowlist regexes match only the "
+        "extracted `Secret` value, never `line` or `match` (CIG-03)"
+    )
+    assert allowlist.get("paths") == [r"^\.gitleaks\.toml$"], (
+        ".gitleaks.toml `[allowlist].paths` must exclude only `.gitleaks.toml` itself; "
+        "broad exclusions (`^docs/`, `^plans/`, `^tests/`, `\\.env\\.example$`) blind secret scanning"
+    )
+    compiled_paths = [re.compile(pat) for pat in allowlist.get("paths", [])]
+    compiled_allow_regexes = []
+    for pat in allowlist.get("regexes", []):
+        assert pat.startswith("^") and pat.endswith("$"), (
+            f".gitleaks.toml allowlist regex {pat!r} must be anchored with `^...$`"
+        )
+        compiled_allow_regexes.append(re.compile(pat))
+
+    for must_scan_path in (
+        "infra/targets/gcp-gke/main.tf",
+        "docs/operations/GUIDE.md",
+        "plans/rollout.md",
+        "tests/test_secrets.py",
+        "contrib/provider_01/tests/test_provider.py",
+        ".env.example",
+    ):
+        assert not any(p.search(must_scan_path) for p in compiled_paths), (
+            f".gitleaks.toml path allowlist must not exclude {must_scan_path!r}"
         )
 
-    allowlist = cfg.get("allowlist", {})
-    for pat in allowlist.get("paths", []):
-        compiled = re.compile(pat)
-        assert not compiled.search("infra/targets/gcp-gke/main.tf"), (
-            f".gitleaks.toml path allowlist {pat!r} must not exclude active infra/ files"
+    # Build synthetic secret strings dynamically so no literal secret is stored in source.
+    # Place each sample on a line containing words/markers that previously suppressed
+    # the entire line under `regexTarget = "line"` (`example`, `placeholder`, `changeme`, `${VAR}`, `{{tpl}}`).
+    planted_samples = {
+        "cage-langfuse-key": (
+            "docs/README.md",
+            "sk-lf-" + "a1b2c3d4e5f6g7h8i9j0k1",
+        ),
+        "cage-huggingface-token": (
+            "plans/rollout.md",
+            "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2",
+        ),
+        "cage-google-credential": (
+            "tests/test_auth.py",
+            "GOOG" + "1234567890abcdefghij1234",
+        ),
+        "cage-aws-access-key-id": (
+            "contrib/provider_01/tests/test_x.py",
+            "AKIA" + "1234567890ABCDEF",
+        ),
+        "cage-private-key": (
+            ".env.example",
+            "-----BEGIN " + "RSA PRIVATE KEY-----",
+        ),
+    }
+    for rule_id, (target_path, sample_secret) in planted_samples.items():
+        assert rule_id in rules, f"Missing rule {rule_id} in .gitleaks.toml"
+        adversarial_line = (
+            f'SECRET="{sample_secret}" # example placeholder changeme '
+            "${ENV_REF} {{jinja_var}}"
         )
-    for pat in allowlist.get("regexes", []):
-        re.compile(pat)
+        match = rules[rule_id].search(adversarial_line)
+        assert match is not None, (
+            f"Rule {rule_id} failed to match planted secret pattern on {adversarial_line!r}"
+        )
+        extracted_secret = match.group(0)
+        assert not any(p.search(target_path) for p in compiled_paths), (
+            f"Planted secret path {target_path!r} was suppressed by [allowlist].paths"
+        )
+        assert not any(rx.search(extracted_secret) for rx in compiled_allow_regexes), (
+            f"Planted secret {extracted_secret!r} for {rule_id} was suppressed by [allowlist].regexes"
+        )
 
 
 def test_gate_license_guard_rejects_planted_gpl_dependency() -> None:
-    """`license_guard.yml` forbidden license regex must flag GPL, AGPL, and LGPL packages and allow dual-licensed MIT/Apache/BSD."""
+    """`license_guard.yml` must install `--locked --all-groups --all-extras`, enforce non-vacuity sentinels, and flag GPL/AGPL/LGPL packages."""
+    import tomllib
+
     lg_data = yaml.safe_load(
         (WORKFLOWS_DIR / "license_guard.yml").read_text(encoding="utf-8")
     )
-    step_run = lg_data["jobs"]["license-check"]["steps"][5]["run"]
+    steps = lg_data["jobs"]["license-check"]["steps"]
+    steps_by_name = {s.get("name"): s for s in steps}
+
+    install_run = steps_by_name["Install Dependencies"]["run"]
+    assert "uv sync" in install_run
+    assert "--locked" in install_run
+    assert "--all-groups" in install_run
+    assert "--all-extras" in install_run
+    for s in steps:
+        assert "uv pip install" not in (s.get("run") or ""), (
+            "license_guard.yml must not mutate .venv with unpinned `uv pip install`"
+        )
+
+    step_run = steps_by_name["Run License Audit"]["run"]
+    assert "uv run --no-sync pip-licenses" in step_run
+    for sentinel in (
+        "grpcio",
+        "yfinance",
+        "nemoguardrails",
+        "openai",
+        "langgraph",
+        "google-cloud-storage",
+        "boto3",
+        "clickhouse-connect",
+        "dowhy",
+        "langfuse",
+        "ruff",
+    ):
+        assert sentinel in step_run, (
+            f"license_guard.yml non-vacuity check missing optional-extra sentinel {sentinel!r}"
+        )
+
+    pyproject = tomllib.loads(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    for extra_name, specs in (
+        pyproject.get("project", {}).get("optional-dependencies", {}).items()
+    ):
+        for spec in specs:
+            assert not spec.lower().startswith("codespell"), (
+                f"GPL-2.0-only codespell must not appear in optional extra {extra_name!r}"
+            )
+
     m = re.search(r"grep -iE '([^']+)'", step_run)
     m_allow = re.search(r"grep -viE '([^']+)'", step_run)
     assert m is not None
@@ -1151,6 +1260,7 @@ def test_gate_license_guard_rejects_planted_gpl_dependency() -> None:
         )
 
     for forbidden in (
+        '{"Name": "codespell", "License": "GPL-2.0-only"}',
         '{"Name": "bad", "License": "GPLv3"}',
         '{"Name": "bad", "License": "GPL-3.0-only"}',
         '{"Name": "bad", "License": "GNU Affero General Public License v3 (AGPL-3.0)"}',
@@ -1168,18 +1278,36 @@ def test_gate_license_guard_rejects_planted_gpl_dependency() -> None:
 def test_gate_apac_mas_and_eu_ecb_compliance_workflows_catch_planted_defects(
     tmp_path: Path,
 ) -> None:
-    """All 4 inline Python gates in `apac-mas-compliance.yml` and `eu-ecb-compliance.yml` must pass on repo and fail on planted defects."""
-    for wf_name, _region_prefix, dev_tfvars_name, enable_flag, baseline_name in (
+    """`apac-mas-compliance.yml` and `eu-ecb-compliance.yml` must delegate to posture scripts with --skip-universal and catch planted defects."""
+    for (
+        wf_name,
+        script_rel,
+        manifest_name,
+        region_prefix,
+        jurisdiction,
+        prod_tfvars_name,
+        dev_tfvars_name,
+        enable_flag,
+        baseline_name,
+    ) in (
         (
             "apac-mas-compliance.yml",
-            "asia-",
+            "scripts/check_apac_mas_posture.py",
+            "lula-validation-mas-feat.yaml",
+            "asia-southeast1",
+            "APAC_MAS",
+            "apac-prod.tfvars",
             "apac-dev.tfvars",
             "enforce_in_dev",
             "APAC_MAS_BASELINE.json",
         ),
         (
             "eu-ecb-compliance.yml",
-            "europe-",
+            "scripts/check_eu_ecb_posture.py",
+            "lula-validation-eu-ai-act-art9.yaml",
+            "europe-west1",
+            "EU_ECB",
+            "eu-prod.tfvars",
             "eu-dev.tfvars",
             "enforce_in_dev",
             "EU_ECB_BASELINE.json",
@@ -1187,78 +1315,121 @@ def test_gate_apac_mas_and_eu_ecb_compliance_workflows_catch_planted_defects(
     ):
         wf_data = yaml.safe_load((WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8"))
         job = next(iter(wf_data["jobs"].values()))
-        py_steps = [
-            (s["name"], _extract_heredoc_python(s["run"]))
+        inline_py = [
+            s["name"]
             for s in job["steps"]
             if isinstance(s, dict) and "python3 - <<" in str(s.get("run", ""))
         ]
-        assert len(py_steps) == 4, (
-            f"Expected 4 Python gate steps in {wf_name}, found {len(py_steps)}"
+        assert not inline_py, (
+            f"{wf_name} should invoke {script_rel} --skip-universal without inline heredocs: {inline_py}"
+        )
+        posture_runs = [
+            str(s.get("run", ""))
+            for s in job["steps"]
+            if isinstance(s, dict) and script_rel in str(s.get("run", ""))
+        ]
+        assert len(posture_runs) == 1 and "--skip-universal" in posture_runs[0], (
+            f"{wf_name} must invoke {script_rel} --skip-universal; found {posture_runs}"
         )
 
-        # 1. Every step must pass (exit 0) against the real repository
-        for step_name, script in py_steps:
-            proc = subprocess.run(
-                [sys.executable, "-c", script],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert proc.returncode == 0, (
-                f"{wf_name} step {step_name!r} failed on clean repo:\n{proc.stdout}\n{proc.stderr}"
-            )
+        # 1. Script must pass (exit 0) against the real repository
+        script_path = REPO_ROOT / script_rel
+        clean_proc = subprocess.run(
+            [sys.executable, str(script_path), "--skip-universal"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert clean_proc.returncode == 0, (
+            f"{script_rel} --skip-universal failed on clean repo:\n{clean_proc.stdout}\n{clean_proc.stderr}"
+        )
 
-        # 2. Every step must fail (exit 1) when its guarded files/invariants are missing in tmp_path
+        # 2. Script must fail (exit 1) when guarded files are missing in tmp_path
         sandbox = tmp_path / wf_name.replace(".yml", "")
         sandbox.mkdir(parents=True)
-        for step_name, script in py_steps:
-            proc = subprocess.run(
-                [sys.executable, "-c", script],
-                cwd=sandbox,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert proc.returncode != 0, (
-                f"{wf_name} step {step_name!r} silently exited 0 when files were missing!"
-            )
-
-        # 3. Planted dev.tfvars with enforce_in_dev or enable_audit_logging set to false must fail step 3
-        dev_tfvars = sandbox / "infra" / "targets" / "gcp-gke" / dev_tfvars_name
-        dev_tfvars.parent.mkdir(parents=True, exist_ok=True)
-        for bad_tfvars in (
-            f"{enable_flag} = false\nenable_audit_logging = true\n",
-            f"{enable_flag} = true\nenable_audit_logging = false\n",
-        ):
-            dev_tfvars.write_text(bad_tfvars, encoding="utf-8")
-            proc_step3 = subprocess.run(
-                [sys.executable, "-c", py_steps[2][1]],
-                cwd=sandbox,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert proc_step3.returncode != 0, (
-                f"{wf_name} step 3 ({py_steps[2][0]!r}) exited 0 on {bad_tfvars!r}!"
-            )
-
-        # 4. Planted baseline threshold file without SR 26-2 sentinel must fail step 4
-        thresh_dir = sandbox / "config" / "thresholds"
-        thresh_dir.mkdir(parents=True, exist_ok=True)
-        (thresh_dir / baseline_name).write_text(
-            '{"thresholds": {}}\n', encoding="utf-8"
-        )
-        proc_step4 = subprocess.run(
-            [sys.executable, "-c", py_steps[3][1]],
+        missing_proc = subprocess.run(
+            [sys.executable, str(script_path), "--skip-universal"],
             cwd=sandbox,
             capture_output=True,
             text=True,
             check=False,
         )
-        assert proc_step4.returncode != 0, (
-            f"{wf_name} step 4 ({py_steps[3][0]!r}) exited 0 when SR 26-2 sentinel was missing!"
+        assert missing_proc.returncode != 0, (
+            f"{script_rel} silently exited 0 when files were missing!"
         )
+
+        # Populate a clean minimal sandbox, then plant individual defects
+        (sandbox / "compliance" / "lula").mkdir(parents=True)
+        (sandbox / "compliance" / "lula" / manifest_name).write_text(
+            "component-definition: {}\n", encoding="utf-8"
+        )
+        tfvars_dir = sandbox / "infra" / "targets" / "gcp-gke"
+        tfvars_dir.mkdir(parents=True)
+        (tfvars_dir / prod_tfvars_name).write_text(
+            f'region = "{region_prefix}"\n'
+            f'cage_deployment_region = "{jurisdiction}"\n'
+            'environment = "prod"\n',
+            encoding="utf-8",
+        )
+        dev_tfvars = tfvars_dir / dev_tfvars_name
+        dev_tfvars.write_text(
+            f"{enable_flag} = true\nenable_audit_logging = true\n", encoding="utf-8"
+        )
+        thresh_dir = sandbox / "config" / "thresholds"
+        thresh_dir.mkdir(parents=True)
+        valid_baseline = json.dumps(
+            {
+                "_documentation": {
+                    "governance_controls": {
+                        "SR_26_2_SENTINEL": {
+                            "control_id": "SR_26_2_SENTINEL",
+                            "sentinel_ref": "SR 26-2",
+                            "status": "ACKNOWLEDGED",
+                            "description": "SR 26-2 acknowledgment; carries no legal force.",
+                        }
+                    }
+                }
+            }
+        )
+        (thresh_dir / baseline_name).write_text(valid_baseline, encoding="utf-8")
+
+        # 3. Planted dev.tfvars with enforce_in_dev or enable_audit_logging set to false must fail
+        for bad_tfvars in (
+            f"{enable_flag} = false\nenable_audit_logging = true\n",
+            f"{enable_flag} = true\nenable_audit_logging = false\n",
+        ):
+            dev_tfvars.write_text(bad_tfvars, encoding="utf-8")
+            proc_tfvars = subprocess.run(
+                [sys.executable, str(script_path), "--skip-universal"],
+                cwd=sandbox,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc_tfvars.returncode != 0, (
+                f"{script_rel} exited 0 on {bad_tfvars!r}!"
+            )
+        dev_tfvars.write_text(
+            f"{enable_flag} = true\nenable_audit_logging = true\n", encoding="utf-8"
+        )
+
+        # 4. Planted baseline without SR 26-2 sentinel or with comment-only phrases must fail
+        for bad_baseline in (
+            '{"thresholds": {}}\n',
+            '{"_comment": "SR 26-2 has no legal force here"}\n',
+        ):
+            (thresh_dir / baseline_name).write_text(bad_baseline, encoding="utf-8")
+            proc_sentinel = subprocess.run(
+                [sys.executable, str(script_path), "--skip-universal"],
+                cwd=sandbox,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc_sentinel.returncode != 0, (
+                f"{script_rel} exited 0 on planted sentinel defect {bad_baseline!r}!"
+            )
 
 
 def test_gate_locust_baseline_catches_planted_p95_regression(tmp_path: Path) -> None:
@@ -1939,13 +2110,39 @@ def test_publish_client_sdk_tag_version_guard_and_per_tag_scoping(
     )
     assert ver_proc.stdout.strip() == conf_ver
 
-    build_conf_run = str(
-        by_name["Build CAGE Conformance Verifier Wheel & Sdist"]["run"]
+    # The tag-time build runs the same two-phase smoke script as the PR job, so a
+    # conformance-v* tag cannot publish a wheel or sdist the smoke did not exercise.
+    build_conf = by_name[
+        "Build CAGE Conformance Verifier Wheel & Sdist (Two-Phase Smoke)"
+    ]
+    build_conf_if = str(build_conf["if"])
+    assert "workflow_dispatch" in build_conf_if
+    assert "refs/tags/conformance-v" in build_conf_if
+    assert "refs/tags/client-v" not in build_conf_if
+    assert (
+        str(build_conf["run"]).strip() == "bash scripts/smoke_test_conformance_wheel.sh"
     )
-    assert 'dist/cage_conformance-"${CONF_VERSION}".tar.gz' in build_conf_run
-    assert 'grep -Fx "${CONF_VERSION}"' in build_conf_run
-    assert "verify" in build_conf_run
-    assert "${{" not in build_conf_run
+    assert build_conf["env"] == {"COMMIT_SHA": "${{ github.sha }}"}
+    conf_smoke_text = (
+        REPO_ROOT / "scripts" / "smoke_test_conformance_wheel.sh"
+    ).read_text(encoding="utf-8")
+    for needle in (
+        "set -euo pipefail",
+        "uv build",
+        'WHEEL_PATH="dist/cage_conformance-${CONF_VERSION}-py3-none-any.whl"',
+        'SDIST_PATH="dist/cage_conformance-${CONF_VERSION}.tar.gz"',
+        'grep -Fx "${CONF_VERSION}"',
+        "=== Phase 1a: bare wheel smoke",
+        "=== Phase 1b: sdist smoke",
+        "=== Phase 2: [attest] extra smoke",
+        "--trace src/cage_conformance/vectors/trace_v1.json",
+    ):
+        assert needle in conf_smoke_text, needle
+
+    conf_sync_run = str(by_name["Verify cage-conformance proof sync"]["run"])
+    assert "refs/tags/conformance-v*" in conf_sync_run
+    assert '--cutting-release-tag "$REF_NAME"' in conf_sync_run
+    assert "${{" not in conf_sync_run
 
     ghcr_conf = by_name["Publish CAGE Conformance Verifier to GitHub Packages (GHCR)"]
     ghcr_conf_if = str(ghcr_conf["if"])
@@ -1953,12 +2150,28 @@ def test_publish_client_sdk_tag_version_guard_and_per_tag_scoping(
     assert "refs/tags/conformance-v" in ghcr_conf_if
     assert "refs/tags/client-v" not in ghcr_conf_if
     ghcr_conf_run = str(ghcr_conf["run"])
-    assert "FROM python:3.12-slim" in ghcr_conf_run
-    assert 'ENTRYPOINT ["cage-conformance"]' in ghcr_conf_run
+    dockerfile_text = (
+        REPO_ROOT / "packages" / "cage-conformance" / "Dockerfile"
+    ).read_text(encoding="utf-8")
+    assert "FROM python:3.12-slim" not in dockerfile_text
+    assert "FROM scratch" not in dockerfile_text
+    assert "cgr.dev/chainguard/wolfi-base@sha256:" in dockerfile_text
+    assert 'ENTRYPOINT ["cage-conformance"]' in dockerfile_text
+    assert "USER 65532:65532" in dockerfile_text
+    assert 'org.opencontainers.image.revision="${COMMIT_SHA}"' in dockerfile_text
+    assert 'org.opencontainers.image.version="${CONF_VERSION}"' in dockerfile_text
+    assert "packages/cage-conformance/Dockerfile" in ghcr_conf_run
+    assert "sha256sum -c -" in ghcr_conf_run
+    assert "trivy image" in ghcr_conf_run
+    assert "--severity CRITICAL,HIGH" in ghcr_conf_run
+    assert "--exit-code 1" in ghcr_conf_run
     assert 'grep -Fx "${CONF_VERSION}"' in ghcr_conf_run
-    assert "FROM scratch" not in ghcr_conf_run
     assert "${{" not in ghcr_conf_run
-    assert ghcr_conf_run.index("docker run --rm") < ghcr_conf_run.index("docker push")
+    assert (
+        ghcr_conf_run.index("docker run --rm")
+        < ghcr_conf_run.index("trivy image")
+        < ghcr_conf_run.index("docker push")
+    )
 
     # PyPI publish steps scoped strictly to their own release tag (never cross-published or dispatched)
     pypi_client_if = str(
@@ -2025,3 +2238,487 @@ def test_ci_conformance_oidc_attest_smoke_job_is_enforcing_and_fork_safe() -> No
         assert required_fragment in smoke_run, (
             f"conformance-oidc-smoke missing {required_fragment!r}"
         )
+
+
+def test_gate_ci_workflow_binary_pinning_and_least_privilege_posture() -> None:
+    """Enforce CIG-01, CIG-04 & POAM-2026-243: built-image CVE scans, 6-image Wolfi sbom.yml matrix (including lula and inference-stub), SHA-256 verified CLI binaries, least-privilege tokens, and step-scoped S3 secrets."""
+    sec_yaml = yaml.safe_load(
+        (WORKFLOWS_DIR / "security-scan.yml").read_text(encoding="utf-8")
+    )
+    sbom_yaml = yaml.safe_load((WORKFLOWS_DIR / "sbom.yml").read_text(encoding="utf-8"))
+    ci_yaml = yaml.safe_load((WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8"))
+    dep_rev_yaml = yaml.safe_load(
+        (WORKFLOWS_DIR / "dependency-review.yml").read_text(encoding="utf-8")
+    )
+    lula2_yaml = yaml.safe_load(
+        (WORKFLOWS_DIR / "lula2-pr-compliance.yml").read_text(encoding="utf-8")
+    )
+
+    # 1. Root Dockerfile must verify en_core_web_lg wheel via --require-hashes (CIG-01)
+    root_dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "en_core_web_lg-3.8.0-py3-none-any.whl" in root_dockerfile
+    assert "--require-hashes" in root_dockerfile
+    assert (
+        "--hash=sha256:293e9547a655b25499198ab15a525b05b9407a75f10255e405e8c3854329ab63"
+        in root_dockerfile
+    )
+
+    # 2. security-scan.yml: container-image-scan must scan built images, never fs "." (CIG-01)
+    img_job = sec_yaml["jobs"]["container-image-scan"]
+    trivy_steps = [
+        s
+        for s in img_job["steps"]
+        if str(s.get("uses", "")).startswith("aquasecurity/trivy-action@")
+    ]
+    assert len(trivy_steps) == 2
+    for ts in trivy_steps:
+        assert ts["with"].get("scan-type") == "image"
+        assert ts["with"].get("image-ref") == "scan-target:${{ github.sha }}"
+        assert "scan-ref" not in ts["with"]
+
+    # 3. security-scan.yml: least privilege & SHA-256 verified OPA v0.70.0 / Syft / Grype / Gitleaks (CIG-04)
+    assert sec_yaml["jobs"]["sbom-generation"]["permissions"] == {"contents": "read"}
+    opa_run = next(
+        s["run"]
+        for s in sec_yaml["jobs"]["rego-policy-lint"]["steps"]
+        if s.get("name") == "Install OPA"
+    )
+    assert 'OPA_VERSION="0.70.0"' in opa_run
+    assert "sha256sum -c -" in opa_run
+
+    for job_id, step_name in (
+        ("sbom-generation", "Install Syft (SBOM generator — anchore/syft)"),
+        ("sbom-generation", "Install Grype (vulnerability scanner — anchore/grype)"),
+        ("secret-scan", "Install Gitleaks"),
+    ):
+        run_block = next(
+            s["run"]
+            for s in sec_yaml["jobs"][job_id]["steps"]
+            if s.get("name") == step_name
+        )
+        assert "sha256sum -c -" in run_block, (
+            f"{job_id}::{step_name} must verify SHA-256"
+        )
+        assert "install.sh" not in run_block
+        assert re.search(r"\|\s*(?:ba)?sh\b", run_block) is None
+
+    # 4. sbom.yml: all 6 Wolfi images, expanded trigger paths, SHA-256 Trivy, step-scoped S3 secrets (CIG-01 & CIG-04)
+    sbom_on = sbom_yaml.get("on", sbom_yaml.get(True))
+    expected_sbom_paths = {
+        "src/**",
+        "packages/cage-client/**",
+        "config/**",
+        "compliance/**",
+        "Dockerfile*",
+        "deployment/docker/**",
+        ".trivyignore",
+        "pyproject.toml",
+        "uv.lock",
+        ".github/workflows/sbom.yml",
+    }
+    assert expected_sbom_paths <= set(sbom_on["push"]["paths"])
+    assert expected_sbom_paths <= set(sbom_on["pull_request"]["paths"])
+
+    sbom_job = sbom_yaml["jobs"]["sbom-scan"]
+    matrix_names = {
+        entry["name"] for entry in sbom_job["strategy"]["matrix"]["service"]
+    }
+    assert matrix_names == {
+        "governed-financial-advisor",
+        "gateway",
+        "compliance-bridge",
+        "nemo-guardrails",
+        "lula",
+        "inference-stub",
+    }
+    assert "env" not in sbom_job, (
+        "sbom.yml must not expose SBOM_S3_* secrets in job-wide `env:`"
+    )
+    for s in sbom_job["steps"]:
+        step_env = s.get("env") or {}
+        if s.get("name") != "Upload SBOM to object storage (S3-compatible)":
+            assert "AWS_ACCESS_KEY_ID" not in step_env
+            assert "AWS_SECRET_ACCESS_KEY" not in step_env
+            assert "SBOM_S3_ACCESS_KEY" not in step_env
+            assert "SBOM_S3_SECRET_KEY" not in step_env
+        if "run" in s:
+            assert "${{" not in s["run"], (
+                f"Template interpolation forbidden in sbom.yml step {s.get('name')!r}"
+            )
+    trivy_install_run = next(
+        s["run"] for s in sbom_job["steps"] if s.get("name") == "Install Trivy"
+    )
+    assert "sha256sum -c -" in trivy_install_run
+    assert "apt-get install -y trivy" not in trivy_install_run
+
+    # 5. ci.yml::mesh-conformance: SHA-256 verified Linkerd CLI & Gateway API manifest (CIG-04)
+    mesh_install_run = next(
+        s["run"]
+        for s in ci_yaml["jobs"]["mesh-conformance"]["steps"]
+        if s.get("name", "").startswith("Create kind cluster")
+    )
+    assert "install-edge" not in mesh_install_run
+    assert re.search(r"\|\s*(?:ba)?sh\b", mesh_install_run) is None
+    assert mesh_install_run.count("sha256sum -c -") >= 2
+
+    # 6. Least-privilege permissions & persist-credentials: false across audited PR workflows (CIG-04)
+    assert dep_rev_yaml["permissions"] == {"contents": "read"}
+    assert lula2_yaml["permissions"] == {"contents": "read"}
+    for wf_name, wf_doc in (
+        ("security-scan.yml", sec_yaml),
+        ("sbom.yml", sbom_yaml),
+        ("dependency-review.yml", dep_rev_yaml),
+        ("lula2-pr-compliance.yml", lula2_yaml),
+    ):
+        for job_name, job_cfg in wf_doc["jobs"].items():
+            for step in job_cfg.get("steps", []):
+                if str(step.get("uses", "")).startswith("actions/checkout@"):
+                    assert (step.get("with") or {}).get(
+                        "persist-credentials"
+                    ) is False, (
+                        f"{wf_name}::{job_name} checkout must set `persist-credentials: false`"
+                    )
+
+
+@pytest.mark.parametrize(
+    "flag_builder",
+    [
+        lambda p: f"gh pr create --title test --body-file {p}",
+        lambda p: f"gh pr create --title test --body-file={p}",
+        lambda p: f"gh api repos/o/r --input {p}",
+        lambda p: f"gh api repos/o/r --input={p}",
+        lambda p: f"gh api repos/o/r -F body=@{p}",
+        lambda p: f"gh api repos/o/r --field=body=@{p}",
+        lambda p: f"gh api repos/o/r -F@{p}",
+    ],
+    ids=[
+        "body-file-space",
+        "body-file-eq",
+        "input-space",
+        "input-eq",
+        "field-short-at",
+        "field-long-eq-at",
+        "field-short-attached-at",
+    ],
+)
+def test_poam_2026_214_resolved_payload_hygiene_and_zero_commit_push_guard(
+    tmp_path: Path,
+    flag_builder: Any,
+) -> None:
+    """POAM-2026-214: a clean payload at a path matching a denylist token must not be refused,
+    while leaks inside referenced payloads/heredocs/inline args and 0-commit pushes fail closed.
+
+    Contract direction (``POAM-2026-258``, lockstep with external Patches 1-3):
+    ``SUPPORTED_FILE_PAYLOAD_OPTIONS`` mirrors the external reader's full set
+    of public file options, subcommand-gated ``@file`` / plain-path ``-F`` and
+    ``--field`` forms, ``pr`` ``-T``/``--template``, and ``secret``/``variable``
+    ``-f``/``--env-file`` (routed to ``ask_findings`` in ``audit_command_payloads_outcome``).
+    """
+    assert set(check_command_payload_hygiene.SUPPORTED_FILE_PAYLOAD_OPTIONS) == {
+        "--body-file",
+        "--input",
+        "--notes-file",
+        "--from-file",
+        "--template (pr)",
+        "--env-file (secret/variable)",
+        "-F",
+        "--field @",
+        "-f (secret/variable)",
+        "-T (pr)",
+    }
+
+    token = "example-denied-token"
+    path_with_token = tmp_path / token / "scratch" / "payload.md"
+    path_with_token.parent.mkdir(parents=True, exist_ok=True)
+    path_with_token.write_text(
+        "Clean PR summary with public identifiers only.\n", encoding="utf-8"
+    )
+
+    # Property 1: clean payload referenced by a path containing a matched substring passes.
+    cmd_clean_payload = flag_builder(path_with_token)
+    assert (
+        check_command_payload_hygiene.audit_command_payloads(
+            cmd_clean_payload, prohibited_identifiers=[token]
+        )
+        == []
+    )
+
+    # Property 2: leaked token inside the referenced payload at a benign path is refused.
+    benign_dirty = tmp_path / "benign" / "dirty.md"
+    benign_dirty.parent.mkdir(parents=True, exist_ok=True)
+    benign_dirty.write_text(f"Leaked {token} in body.\n", encoding="utf-8")
+    assert check_command_payload_hygiene.audit_command_payloads(
+        flag_builder(benign_dirty), prohibited_identifiers=[token]
+    )
+
+    # Property 3: missing referenced file fails closed.
+    missing_path = tmp_path / "missing" / "absent.md"
+    assert check_command_payload_hygiene.audit_command_payloads(
+        flag_builder(missing_path), prohibited_identifiers=[token]
+    )
+
+    # Property 4: inline --body / heredoc body containing the token is still refused.
+    assert check_command_payload_hygiene.audit_command_payloads(
+        f"gh pr create --title test --body 'leaked {token}'",
+        prohibited_identifiers=[token],
+    )
+    assert check_command_payload_hygiene.audit_command_payloads(
+        f"gh pr create --body-file - <<'EOF'\nleaked {token}\nEOF",
+        prohibited_identifiers=[token],
+    )
+
+    # Property 5: chained git commit && git push with 0 or >=1 prior commits fails closed;
+    # standalone clean git push passes.
+    assert check_command_payload_hygiene.audit_command_payloads(
+        "git add README.md && git commit -m 'docs: update' && git push origin feat/x",
+        prohibited_identifiers=[token],
+        unpushed_commit_count=0,
+    )
+    assert check_command_payload_hygiene.audit_command_payloads(
+        "git add README.md && git commit -m 'docs: update' && git push origin feat/x",
+        prohibited_identifiers=[token],
+        unpushed_commit_count=1,
+    )
+    assert (
+        check_command_payload_hygiene.audit_command_payloads(
+            "git push origin feat/x",
+            prohibited_identifiers=[token],
+            unpushed_commit_count=1,
+        )
+        == []
+    )
+
+
+def test_poam_2026_214_chained_commit_then_push_lockstep_scoping(
+    tmp_path: Path,
+) -> None:
+    """POAM-2026-214 Criterion 2 lockstep: chained commit && push refuses per repo root,
+    while standalone push, quoted '&&' in commit messages, and cross-repo -C chains pass."""
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    (repo_a / ".git").mkdir(parents=True)
+    (repo_b / ".git").mkdir(parents=True)
+    (repo_a / "sub").mkdir()
+
+    # Same repo via subdirectory still maps to repo_a and fails closed.
+    assert any(
+        "chained git commit && git push" in v
+        for v in check_command_payload_hygiene.audit_command_payloads(
+            "git -C repo_a commit -m 'msg' && git -C repo_a/sub push origin main",
+            cwd=tmp_path,
+            prohibited_identifiers=[],
+            unpushed_commit_count=2,
+        )
+    )
+    # Quoted && inside commit message is not treated as a shell separator.
+    assert (
+        check_command_payload_hygiene.audit_command_payloads(
+            'git -C repo_a commit -m "fix: a && b"',
+            cwd=tmp_path,
+            prohibited_identifiers=[],
+            unpushed_commit_count=1,
+        )
+        == []
+    )
+    # Commit in repo_a does not taint a push in repo_b.
+    assert (
+        check_command_payload_hygiene.audit_command_payloads(
+            "git -C repo_a commit -m 'msg' && git -C repo_b push origin main",
+            cwd=tmp_path,
+            prohibited_identifiers=[],
+            unpushed_commit_count=1,
+        )
+        == []
+    )
+    # Standalone push in repo_a remains unaffected across invocations.
+    assert (
+        check_command_payload_hygiene.audit_command_payloads(
+            "git -C repo_a push origin main",
+            cwd=tmp_path,
+            prohibited_identifiers=[],
+            unpushed_commit_count=1,
+        )
+        == []
+    )
+
+
+def test_poam_2026_258_raw_field_at_syntax_stays_scanned_inline(
+    tmp_path: Path,
+) -> None:
+    """POAM-2026-258: literal/format flags never read files, so denylist tokens stay
+    scanned in inline command arguments rather than being excised as file paths."""
+    token = "example-denied-token"
+    clean_file = tmp_path / token
+    clean_file.write_text("clean content on disk\n", encoding="utf-8")
+
+    for cmd in (
+        f"gh api repos/o/r -f body=@{token}",
+        f"gh api repos/o/r --raw-field body=@{token}",
+        f"gh api repos/o/r --raw-field=body=@{token}",
+        f"gh api repos/o/r --template {{{{{token}}}}}",
+        f"gh api repos/o/r -t {{{{{token}}}}}",
+        f"gh workflow run deploy.yml -f env=@{token}",
+        f"gh pr create --title test -f {token}",
+        f"gh release create v1.0 --field body=@{token}",
+    ):
+        violations = check_command_payload_hygiene.audit_command_payloads(
+            cmd, cwd=tmp_path, prohibited_identifiers=[token]
+        )
+        assert any("command arguments/data" in v for v in violations), (cmd, violations)
+        assert not any("referenced payload" in v for v in violations), (cmd, violations)
+
+
+@pytest.mark.parametrize(
+    ("cmd_template", "expect_ask_only"),
+    [
+        ("gh release create v1.0 --notes-file {p}", False),
+        ("gh release edit v1.0 --notes-file={p}", False),
+        ("gh release create v1.0 -F {p}", False),
+        ("gh agent-task create --from-file {p}", False),
+        ("gh agent-task create --from-file={p}", False),
+        ("gh agent-task create -F {p}", False),
+        ("gh workflow run deploy.yml -F payload=@{p}", False),
+        ("gh workflow run deploy.yml --field payload=@{p}", False),
+        ("gh workflow run deploy.yml --field=payload=@{p}", False),
+        ("gh workflow run deploy.yml -F@{p}", False),
+        ("gh api repos/o/r --field body=@{p}", False),
+        ("gh api repos/o/r -Fbody=@{p}", False),
+        ("gh pr create --title t --template {p}", False),
+        ("gh pr create --title t -T {p}", False),
+        ("gh secret set MY_SECRET --env-file {p}", True),
+        ("gh variable set MY_VAR --env-file={p}", True),
+        ("gh secret set MY_SECRET -f {p}", True),
+        ("gh variable set MY_VAR -f={p}", True),
+    ],
+)
+def test_poam_2026_258_group_aware_file_shapes_and_ask_routing(
+    tmp_path: Path,
+    cmd_template: str,
+    expect_ask_only: bool,
+) -> None:
+    """POAM-2026-258: all seven gh file flags, subcommand-gated shapes, and upload-intended ask routing."""
+    token = "example-denied-token"
+    clean_dir = tmp_path / token
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    clean_file = clean_dir / "payload.txt"
+    clean_file.write_text("clean content\n", encoding="utf-8")
+
+    # Clean file at a token-bearing path excises cleanly with zero deny/ask findings.
+    clean_outcome = check_command_payload_hygiene.audit_command_payloads_outcome(
+        cmd_template.format(p=clean_file),
+        prohibited_identifiers=[token],
+    )
+    assert clean_outcome.gh_is_write is True
+    assert clean_outcome.deny_violations == ()
+    assert clean_outcome.ask_findings == ()
+
+    # Dirty file routes to ask_findings for --env-file / secret|variable -f and denies otherwise.
+    dirty_file = tmp_path / "dirty.txt"
+    dirty_file.write_text(f"secret={token}\n", encoding="utf-8")
+    dirty_outcome = check_command_payload_hygiene.audit_command_payloads_outcome(
+        cmd_template.format(p=dirty_file),
+        prohibited_identifiers=[token],
+    )
+    assert dirty_outcome.gh_is_write is True
+    if expect_ask_only:
+        assert dirty_outcome.deny_violations == ()
+        assert any("upload-intended file" in f for f in dirty_outcome.ask_findings)
+    else:
+        assert any("referenced payload" in v for v in dirty_outcome.deny_violations)
+
+
+def test_poam_2026_258_group_aware_write_classification() -> None:
+    """POAM-2026-258: gh workflow run is a write; gh run view / workflow view are read-only."""
+    for write_cmd in (
+        "gh workflow run deploy.yml",
+        "gh secret set MY_SEC",
+        "gh variable set MY_VAR",
+        "gh release create v1.0",
+        "gh release upload v1.0 ./dist.tgz",
+        "gh agent-task create",
+        "gh pr create --title test",
+        "gh api repos/o/r -f body=ok",
+    ):
+        assert (
+            check_command_payload_hygiene.audit_command_payloads_outcome(
+                write_cmd, prohibited_identifiers=[]
+            ).gh_is_write
+            is True
+        ), write_cmd
+
+    for read_cmd in (
+        "gh run view 12345",
+        "gh workflow view deploy.yml",
+        "gh workflow list",
+        "gh pr view 42",
+        "gh release view v1.0",
+        "gh api repos/o/r",
+    ):
+        assert (
+            check_command_payload_hygiene.audit_command_payloads_outcome(
+                read_cmd, prohibited_identifiers=[]
+            ).gh_is_write
+            is False
+        ), read_cmd
+
+
+def test_poam_2026_257_dynamic_argument_assembly_staged_and_heredocs_safe() -> None:
+    """POAM-2026-257: dynamic assembly targeting guarded sinks routes to ask_findings,
+    while quoted stdin heredocs and standalone printf logging stay unflagged."""
+    adversarial_cases = [
+        "git commit -m \"$(printf '%s%s' clean msg)\"",
+        'A=part1; B=part2; git commit -m "$A$B"',
+        'eval "kubectl get pods"',
+        "echo aGVsbG8= | base64 -d | gh pr create --body-file -",
+        'MSG=$(printf "%s" "hello"); gh pr comment 1 -b "$MSG"',
+        'terraform apply -var="tag=$(echo x)"',
+    ]
+    for cmd in adversarial_cases:
+        outcome = check_command_payload_hygiene.audit_command_payloads_outcome(
+            cmd, prohibited_identifiers=["example-denied-token"]
+        )
+        assert not outcome.deny_violations, (
+            f"unexpected deny for clean-token cmd: {cmd}"
+        )
+        assert any("POAM-2026-257" in msg for msg in outcome.ask_findings), (
+            f"expected POAM-2026-257 ask_finding for {cmd}, got {outcome.ask_findings}"
+        )
+
+    benign_cases = [
+        "git commit -F - <<'EOF'\nUse printf and $HOME safely in commit notes\nEOF",
+        "gh pr create --title 'docs: summary' --body-file - <<'EOF'\nExplains base64 -d and $VAR safely\nEOF",
+        "printf '%s\\n' ok",
+        "git push origin main",
+    ]
+    for cmd in benign_cases:
+        outcome = check_command_payload_hygiene.audit_command_payloads_outcome(
+            cmd,
+            prohibited_identifiers=["example-denied-token"],
+            unpushed_commit_count=1,
+        )
+        assert not any("POAM-2026-257" in msg for msg in outcome.ask_findings), (
+            f"false positive POAM-2026-257 finding for benign cmd {cmd}: {outcome.ask_findings}"
+        )
+
+    # Scope boundary: quoted heredoc opened by a shell/interpreter is NOT redacted.
+    shell_heredoc = check_command_payload_hygiene.audit_command_payloads_outcome(
+        "bash <<'EOF'\necho ZWNobyBoaQo= | base64 -d\nEOF",
+        prohibited_identifiers=["example-denied-token"],
+    )
+    assert any("POAM-2026-257" in msg for msg in shell_heredoc.ask_findings)
+
+    spec = check_command_payload_hygiene.DYNAMIC_ASSEMBLY_DETECTOR_SPEC
+    assert set(spec) >= {
+        "guarded_sink_basenames",
+        "payload_var_flags",
+        "quoted_heredoc_start",
+        "shell_interpreter_heredoc",
+        "var_assign",
+        "var_concat",
+        "cmd_sub",
+        "encoding_wrapper",
+        "eval",
+        "printf",
+        "crude_sink",
+        "var_ref",
+    }

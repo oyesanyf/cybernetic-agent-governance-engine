@@ -14,9 +14,9 @@
 
 """Bearer token and end-user OIDC authentication for the Governed Financial Advisor API.
 
-C-04: Authenticates API callers via ``CAGE_API_KEY`` using constant-time
-comparison (or a verified end-user OIDC JWT when ``CAGE_USER_OIDC_ISSUER`` is
-configured).
+C-04: Authenticates service callers via ``CAGE_API_KEY`` using constant-time
+comparison (:func:`require_service_api_key`). Only ``POST /agent/query`` also
+accepts a verified end-user OIDC JWT (:func:`require_api_key_or_user_token`).
 
 Issue #520: Binds the end-user principal to an authenticated identity via
 out-of-band ``kid``-resolved OIDC JWT verification (:func:`verify_user_oidc_token`,
@@ -27,11 +27,15 @@ out-of-band ``kid``-resolved OIDC JWT verification (:func:`verify_user_oidc_toke
     manifest (``CAGE_USER_OIDC_JWKS_JSON`` or ``CAGE_USER_OIDC_TRUST_ANCHORS_FILE``).
   - Refuses mismatches between an authenticated token's principal and a
     caller-supplied ``QueryRequest.user_id`` with HTTP 403.
-  - Under enforcing postures (or when ``CAGE_USER_OIDC_ISSUER`` /
-    ``CAGE_REQUIRE_VERIFIED_PRINCIPAL`` is set, unless
-    ``CAGE_ALLOW_ASSERTED_PRINCIPAL=true``), requests without a verified user
-    OIDC token are refused with HTTP 401. Under permissive postures
-    (``dev``/``test``/``ci``), unauthenticated requests carry ``verified=False``.
+  - Under enforcing postures, requests without a verified user OIDC token are
+    refused with HTTP 401, and ``CAGE_ALLOW_ASSERTED_PRINCIPAL`` cannot relax
+    that: the advisor refuses to start with it set
+    (:func:`assert_no_asserted_principal_in_enforcing_posture`), and
+    :func:`requires_verified_principal` ignores it. Under permissive postures
+    (``dev``/``test``/``ci``), the same refusal applies when
+    ``CAGE_USER_OIDC_ISSUER`` or ``CAGE_REQUIRE_VERIFIED_PRINCIPAL`` is set,
+    unless ``CAGE_ALLOW_ASSERTED_PRINCIPAL=true``; otherwise unauthenticated
+    requests carry ``verified=False``.
   - Binds checkpointed conversation threads to the initiating principal via
     :func:`require_thread_owner`, refusing cross-principal access, default-thread
     pre-claiming, and ownerless populated checkpoints.
@@ -40,6 +44,7 @@ out-of-band ``kid``-resolved OIDC JWT verification (:func:`verify_user_oidc_toke
 from __future__ import annotations
 
 import base64
+import enum
 import hmac
 import json
 import logging
@@ -54,7 +59,7 @@ from fastapi import HTTPException, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
-from src.gateway.governance.env_posture import env_flag, is_enforcing
+from src.gateway.governance.env_posture import env_flag, is_enforcing, resolve_posture
 from src.governed_financial_advisor.models.principal import (
     PRINCIPAL_MAX_LEN,
     PRINCIPAL_PATTERN,
@@ -266,14 +271,51 @@ def verify_user_oidc_token(
 
 
 def requires_verified_principal() -> bool:
-    """Return True when the current posture requires a cryptographically verified principal."""
+    """Return True when an advisor request must carry a verified end-user principal.
+
+    Every enforcing posture requires one, whatever ``CAGE_ALLOW_ASSERTED_PRINCIPAL``
+    says (GHSA-c9j3-q7hh-p95m). The flag relaxes only a permissive posture
+    (``dev``/``test``/``ci``), where it overrides ``CAGE_USER_OIDC_ISSUER`` and
+    ``CAGE_REQUIRE_VERIFIED_PRINCIPAL``. The advisor refuses to start in an
+    enforcing posture with the flag set
+    (:func:`assert_no_asserted_principal_in_enforcing_posture`); ignoring it
+    here keeps the request path fail-closed even if that check is bypassed.
+    """
+    if is_enforcing():
+        return True
     if env_flag("CAGE_ALLOW_ASSERTED_PRINCIPAL", False):
         return False
-    if bool(os.environ.get("CAGE_USER_OIDC_ISSUER", "").strip()):
+    if os.environ.get("CAGE_USER_OIDC_ISSUER", "").strip():
         return True
-    if env_flag("CAGE_REQUIRE_VERIFIED_PRINCIPAL", False):
-        return True
-    return is_enforcing()
+    return env_flag("CAGE_REQUIRE_VERIFIED_PRINCIPAL", False)
+
+
+class AssertedPrincipalPostureError(RuntimeError):
+    """``CAGE_ALLOW_ASSERTED_PRINCIPAL`` is set in an enforcing posture."""
+
+
+def assert_no_asserted_principal_in_enforcing_posture() -> None:
+    """Refuse to start when an enforcing posture enables the asserted-principal override.
+
+    ``CAGE_ALLOW_ASSERTED_PRINCIPAL`` accepts a caller-asserted ``user_id``
+    (``verified=False``) in place of a verified end-user OIDC principal. It is
+    a development override: an enforcing posture must authenticate the end
+    user, so setting the flag to a true value there is a misconfiguration that
+    stops the process instead of being silently ignored (GHSA-c9j3-q7hh-p95m).
+    The flag is parsed exactly as :func:`requires_verified_principal` parses it.
+
+    Raises:
+        AssertedPrincipalPostureError: If the posture is enforcing and the
+            flag is set to a true value.
+    """
+    if is_enforcing() and env_flag("CAGE_ALLOW_ASSERTED_PRINCIPAL", False):
+        raise AssertedPrincipalPostureError(
+            "Refusing to start: CAGE_ALLOW_ASSERTED_PRINCIPAL is set in enforcing "
+            f"posture {resolve_posture().value!r}. An enforcing posture requires a "
+            "verified end-user OIDC principal, and this flag would accept a "
+            "caller-asserted user_id instead. Unset CAGE_ALLOW_ASSERTED_PRINCIPAL, "
+            "or run under CAGE_ENV=dev, test or ci."
+        )
 
 
 def _extract_user_oidc_token(request: Any) -> str | None:
@@ -386,47 +428,90 @@ async def require_thread_owner(graph: Any, thread_id: str, user_id: str) -> None
             raise PermissionError("thread_id belongs to another principal")
 
 
-async def require_api_key(
-    credentials: HTTPAuthorizationCredentials = Security(_bearer),
-) -> str:
-    """Validate bearer token against CAGE_API_KEY or CAGE_USER_OIDC_ISSUER. Fail closed.
+class CallerCredentialKind(str, enum.Enum):
+    """Kind of bearer credential accepted by an advisor route dependency."""
 
-    Returns the validated token string on success.
+    SERVICE_API_KEY = "service_api_key"
+    USER_OIDC_TOKEN = "user_oidc_token"
+    DEV_UNAUTHENTICATED = "dev_unauthenticated"
+
+
+def _dev_auth_disabled(api_key: str, oidc_issuer: str) -> bool:
+    """True in a dev posture that configures no credential at all.
+
+    Preserves local development ergonomics without compromising prod. Accepts
+    both ``dev`` and ``development``: Kubernetes deployments commonly use
+    ``CAGE_ENV=development`` (the full word) while local scripts use
+    ``CAGE_ENV=dev``. A missing ``CAGE_ENV`` reads as ``prod``, so it never
+    disables authentication.
+    """
+    cage_env = os.environ.get("CAGE_ENV", "prod").lower()
+    return cage_env in ("dev", "development") and not api_key and not oidc_issuer
+
+
+def _is_service_api_key(provided: str, api_key: str) -> bool:
+    """Constant-time check that ``provided`` is the configured ``CAGE_API_KEY``."""
+    return bool(api_key) and hmac.compare_digest(provided.encode(), api_key.encode())
+
+
+def _unauthorized(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def require_service_api_key(
+    credentials: HTTPAuthorizationCredentials | None = Security(_bearer),
+) -> CallerCredentialKind:
+    """Authenticate the calling service by ``CAGE_API_KEY``. Never an end-user token.
+
+    Guards every advisor route that acts for the service or its operators
+    rather than for the end user who calls ``POST /agent/query``. A verified
+    end-user OIDC JWT is refused here even when ``CAGE_USER_OIDC_ISSUER`` is
+    configured, and every request is refused when ``CAGE_API_KEY`` is unset,
+    except in a dev posture that configures no credential at all.
+
+    Raises:
+        HTTPException(401): If the bearer token is missing or is not
+            ``CAGE_API_KEY``.
+    """
+    api_key = os.environ.get("CAGE_API_KEY", "")
+    oidc_issuer = os.environ.get("CAGE_USER_OIDC_ISSUER", "").strip()
+    if _dev_auth_disabled(api_key, oidc_issuer):
+        logger.warning("CAGE_API_KEY not set — authentication disabled in dev mode")
+        return CallerCredentialKind.DEV_UNAUTHENTICATED
+    if credentials is None or not _is_service_api_key(credentials.credentials, api_key):
+        raise _unauthorized("Service credential required")
+    return CallerCredentialKind.SERVICE_API_KEY
+
+
+async def require_api_key_or_user_token(
+    credentials: HTTPAuthorizationCredentials | None = Security(_bearer),
+) -> CallerCredentialKind:
+    """Authenticate ``POST /agent/query`` by ``CAGE_API_KEY`` or an end-user OIDC JWT.
+
+    The only advisor route an end user may call directly. A bearer token other
+    than ``CAGE_API_KEY`` must verify as an end-user OIDC JWT
+    (:func:`verify_user_oidc_token`) when ``CAGE_USER_OIDC_ISSUER`` is set;
+    :func:`resolve_request_principal` then binds the request to that
+    principal. Every other route depends on :func:`require_service_api_key`.
+    Fail closed.
 
     Raises:
         HTTPException(401): If credentials are missing or invalid.
     """
     api_key = os.environ.get("CAGE_API_KEY", "")
     oidc_issuer = os.environ.get("CAGE_USER_OIDC_ISSUER", "").strip()
-    cage_env = os.environ.get(
-        "CAGE_ENV", "prod"
-    ).lower()  # Default to "prod" to fail-secure: missing CAGE_ENV must not silently disable enforcement
-
-    # In dev with no API key or OIDC issuer configured, allow through with warning.
-    # This preserves local development ergonomics without compromising prod.
-    # Accept both "dev" and "development" — Kubernetes deployments commonly use
-    # CAGE_ENV=development (the full word) while local scripts use CAGE_ENV=dev.
-    if cage_env in ("dev", "development") and not api_key and not oidc_issuer:
+    if _dev_auth_disabled(api_key, oidc_issuer):
         logger.warning("CAGE_API_KEY not set — authentication disabled in dev mode")
-        return "dev-unauthenticated"
-
-    if not credentials or (not api_key and not oidc_issuer):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    provided_str = credentials.credentials
-    if api_key and hmac.compare_digest(provided_str.encode(), api_key.encode()):
-        return provided_str
-
+        return CallerCredentialKind.DEV_UNAUTHENTICATED
+    if credentials is None or (not api_key and not oidc_issuer):
+        raise _unauthorized("Missing credentials")
+    if _is_service_api_key(credentials.credentials, api_key):
+        return CallerCredentialKind.SERVICE_API_KEY
     if oidc_issuer:
-        verify_user_oidc_token(provided_str)
-        return provided_str
-
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Invalid credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+        verify_user_oidc_token(credentials.credentials)
+        return CallerCredentialKind.USER_OIDC_TOKEN
+    raise _unauthorized("Invalid credentials")

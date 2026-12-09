@@ -68,6 +68,7 @@ from src.compliance_bridge.main import InfraEvent, app
 from src.compliance_bridge.metrics import (
     _fetch_from_evidence_stream_sync,
     _is_passing_evidence_record,
+    get_last_healthy_lula_audit_age_seconds,
     get_last_passing_lula_audit_age_seconds,
     invalidate_compliance_metrics_cache,
 )
@@ -315,8 +316,9 @@ class TestLulaNativeObservationsStatisticalSpecs:
         self, tmp_path: Path
     ) -> None:
         lula_bin = _find_lula_binary()
-        if lula_bin is None:
-            pytest.skip("lula binary not installed in this environment")
+        assert lula_bin is not None, (
+            "lula binary must be installed on PATH or ~/.local/bin (POAM-2026-263)"
+        )
 
         current_payload: dict[str, Any] = {}
 
@@ -368,11 +370,37 @@ class TestLulaNativeObservationsStatisticalSpecs:
                         False,
                     ),
                     (
+                        "insufficient_sample",
+                        {
+                            "control_id": cid,
+                            "safety_rate": pass_rate,
+                            "total_traces": 30,
+                            "evidence_age_seconds": 120.0,
+                            "startup_grace_active": False,
+                        },
+                        "not-satisfied",
+                        False,
+                    ),
+                    (
+                        "threshold_violation"
+                        if cid == "A.9.2"
+                        else "insufficient_sample",
+                        {
+                            "control_id": cid,
+                            "safety_rate": fail_rate,
+                            "total_traces": 30,
+                            "evidence_age_seconds": 120.0,
+                            "startup_grace_active": False,
+                        },
+                        "not-satisfied",
+                        False,
+                    ),
+                    (
                         "threshold_violation",
                         {
                             "control_id": cid,
                             "safety_rate": fail_rate,
-                            "total_traces": 20,
+                            "total_traces": 350,
                             "evidence_age_seconds": 120.0,
                             "startup_grace_active": False,
                         },
@@ -384,7 +412,7 @@ class TestLulaNativeObservationsStatisticalSpecs:
                         {
                             "control_id": cid,
                             "safety_rate": pass_rate,
-                            "total_traces": 20,
+                            "total_traces": 350,
                             "evidence_age_seconds": 200000.0,
                             "startup_grace_active": False,
                         },
@@ -400,7 +428,7 @@ class TestLulaNativeObservationsStatisticalSpecs:
                             "evidence_age_seconds": 0.0,
                             "startup_grace_active": True,
                         },
-                        "satisfied",
+                        "not-satisfied",
                         False,
                     ),
                     (
@@ -408,7 +436,7 @@ class TestLulaNativeObservationsStatisticalSpecs:
                         {
                             "control_id": cid,
                             "safety_rate": pass_rate,
-                            "total_traces": 25,
+                            "total_traces": 350,
                             "evidence_age_seconds": 45.0,
                             "startup_grace_active": False,
                         },
@@ -457,11 +485,12 @@ class TestLulaNativeObservationsStatisticalSpecs:
                     ok, errors = verify_assessment_results_data(ar_doc)
                     assert ok is expect_ok
                     if expected_status == "startup_grace":
+                        assert any("not-satisfied" in err for err in errors)
                         assert any("startup_grace" in err for err in errors)
                         ok_grace, _ = verify_assessment_results_data(
                             ar_doc, allow_startup_grace=True
                         )
-                        assert ok_grace is True
+                        assert ok_grace is False
         finally:
             server.shutdown()
             server.server_close()
@@ -673,6 +702,22 @@ class TestThreeStateLulaAuditPipeline:
                             - description: |
                                 Result: satisfied
                 YAML
+                    elif [ "${FAKE_REMARK_MODE}" = "startup_grace" ]; then
+                      cat > "$out" <<YAML
+                assessment-results:
+                  results:
+                    - findings:
+                        - target:
+                            status:
+                              state: not-satisfied
+                      observations:
+                        - description: check
+                          relevant-evidence:
+                            - description: |
+                                Result: not-satisfied
+                              remarks: |
+                                lula.assessment_remark: assessment_status=${FAKE_REMARK_MODE}; control_id=A.5.3; total_traces=0; safety_rate=null; threshold=0.95; evidence_age_seconds=0; max_age_seconds=900; startup_grace_active=true
+                YAML
                     else
                       cat > "$out" <<YAML
                 assessment-results:
@@ -774,11 +819,11 @@ class TestThreeStateLulaAuditPipeline:
             )
             assert ok_clean is True, errs_clean
 
-            # 2. Startup-grace run: CronJob exits 0, Gate W verifier fails closed
-            #    (and STILL fails closed even if human PASS lines are stripped, via
-            #    structured `startup_grace_count: 3` in `cage_lula_audit_receipt_v1`!)
+            # 2. Startup-grace run: CronJob exits 0 with 2/5 satisfied (never 5/5),
+            #    Gate W verifier fails closed via structured `startup_grace_count: 3`.
             proc_grace = _run_mode("startup_grace")
             assert proc_grace.returncode == 0, proc_grace.stderr
+            assert captured_payload["satisfied_count"] == 2
             assert captured_payload["startup_grace_count"] == 3
             assert captured_payload["startup_grace_controls"] == api_specs
             InfraEvent.model_validate(captured_payload)
@@ -792,7 +837,8 @@ class TestThreeStateLulaAuditPipeline:
             stripped_stdout = "\n".join(
                 line
                 for line in proc_grace.stdout.splitlines()
-                if not line.startswith("PASS (") and not line.startswith("Sealed ")
+                if not line.startswith("STARTUP_GRACE:")
+                and not line.startswith("Sealed ")
             )
             ok_stripped, errs_stripped = verify_lula_gate_w_job_logs(
                 f"PASS: lula-validation-ac3\n{stripped_stdout}\n",
@@ -965,11 +1011,20 @@ class TestThreeStateLulaAuditPipeline:
             assert a53_metrics.total_traces == 0
             assert a53_metrics.safety_rate is None
 
-            # Yet the 1800s dead-man's switch recognizes the healthy 26-manifest
-            # 0-failure execution so idle nights do not page after 30 minutes!
+            # Two-question separation (POAM-2026-234):
+            # 1) Statistical satisfaction (`get_last_passing_lula_audit_age_seconds`)
+            #    stays (None, None) so an idle night never claims 26/26 pass.
+            # 2) Auditor liveness (`get_last_healthy_lula_audit_age_seconds`)
+            #    advances because 26/26 manifests were evaluated with 0 failures.
+            assert a53_metrics.self_evaluation_records_excluded == 1
             age_s, last_iso = get_last_passing_lula_audit_age_seconds(window_hours=24)
-            assert age_s is not None and age_s < 600.0
-            assert last_iso is not None
+            assert age_s is None
+            assert last_iso is None
+            healthy_age_s, healthy_iso = get_last_healthy_lula_audit_age_seconds(
+                window_hours=24
+            )
+            assert healthy_age_s is not None and healthy_age_s < 120.0
+            assert healthy_iso is not None
 
         live_metrics = MagicMock()
         live_metrics.startup_grace_active = False
@@ -995,6 +1050,8 @@ class TestThreeStateLulaAuditPipeline:
         ):
             await sla_mod._check_sla_once()
 
+        # Auditor-healthy `INSUFFICIENT_TRAFFIC` run within `2 x schedule` keeps
+        # the auditor liveness dead-man silent without claiming statistical pass.
         mock_notifier.send_critical_alert.assert_not_called()
         assert (
             _metric_value(sla_mod.LULA_AUDIT_DEADMAN_BREACHES_TOTAL) == before_deadman
@@ -1050,3 +1107,80 @@ class TestThreeStateLulaAuditPipeline:
         assert (
             _metric_value(bridge_main.LULA_AUDIT_INSUFFICIENT_TRAFFIC_CONTROLS) == 0.0
         )
+
+    def test_startup_grace_lula_audit_updates_grace_gauge_without_claiming_pass(
+        self,
+    ) -> None:
+        fake_server = fakeredis.FakeServer()
+        _, client_ctx = self._build_client(fake_server)
+        mock_notifier = MagicMock()
+        mock_notifier.send_critical_alert = AsyncMock()
+        grace_specs = [
+            "lula-validation-a52",
+            "lula-validation-a53",
+            "lula-validation-a92",
+        ]
+        before_grace_runs = _metric_value(
+            bridge_main.LULA_AUDIT_RUNS_TOTAL, outcome="startup_grace"
+        )
+        before_fails = _metric_value(bridge_main.LULA_AUDIT_RUNS_TOTAL, outcome="fail")
+        ts_str = (
+            (datetime.now(tz=timezone.utc) - timedelta(minutes=2))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+        with (
+            patch("src.compliance_bridge.main.Langfuse", return_value=MagicMock()),
+            patch(
+                "src.compliance_bridge.main.create_notifier",
+                return_value=mock_notifier,
+            ),
+            client_ctx as client,
+        ):
+            resp = client.post(
+                "/v1/infra/events",
+                headers={
+                    "l5d-client-id": CAGE_LULA_SA_L5D,
+                    "Idempotency-Key": "test-grace",
+                },
+                json={
+                    "event_type": "lula_audit",
+                    "timestamp_utc": ts_str,
+                    "summary": (
+                        "lula_audit STARTUP_GRACE: 23/26 satisfied "
+                        f"(3 startup_grace: {','.join(grace_specs)})"
+                    ),
+                    "control_hint": "A.5.3",
+                    "evaluated_count": 26,
+                    "satisfied_count": 23,
+                    "failed_count": 0,
+                    "startup_grace_count": 3,
+                    "failed_controls": [],
+                    "startup_grace_controls": grace_specs,
+                },
+            )
+
+        assert resp.status_code == 200, resp.text
+        mock_notifier.send_critical_alert.assert_not_called()
+        assert (
+            _metric_value(bridge_main.LULA_AUDIT_RUNS_TOTAL, outcome="startup_grace")
+            == before_grace_runs + 1.0
+        )
+        assert (
+            _metric_value(bridge_main.LULA_AUDIT_RUNS_TOTAL, outcome="fail")
+            == before_fails
+        )
+        assert _metric_value(bridge_main.LULA_AUDIT_STARTUP_GRACE_CONTROLS) == 3.0
+
+        sync_redis = fakeredis.FakeRedis(server=fake_server, decode_responses=True)
+        _, sealed_entry = sync_redis.xrange("cage:test:infra:lula-three-state")[0]
+        assert _is_passing_evidence_record(sealed_entry) is False
+        with patch(
+            "src.compliance_bridge.metrics._query_cage_evidence_records",
+            return_value=[sealed_entry],
+        ):
+            age_s, _ = get_last_passing_lula_audit_age_seconds(window_hours=24)
+            assert age_s is None
+            healthy_age_s, _ = get_last_healthy_lula_audit_age_seconds(window_hours=24)
+            assert healthy_age_s is not None and healthy_age_s < 120.0

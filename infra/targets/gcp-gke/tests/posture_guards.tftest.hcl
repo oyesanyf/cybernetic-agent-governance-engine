@@ -30,7 +30,14 @@
 # key values and CIDRs below are test fixtures, not credentials or operator
 # addresses (203.0.113.0/24 is TEST-NET-3).
 
-mock_provider "google" {}
+mock_provider "google" {
+  mock_data "google_monitoring_notification_channel" {
+    defaults = {
+      enabled = true
+      name    = "projects/cage-test-project/notificationChannels/12345"
+    }
+  }
+}
 mock_provider "helm" {}
 mock_provider "kubernetes" {}
 mock_provider "random" {}
@@ -60,8 +67,15 @@ variables {
 
   enforce_in_dev = false
 
-  langfuse_compliance_public_key = "fake-compliance-public-key"
-  langfuse_compliance_secret_key = "fake-compliance-secret-key"
+  langfuse_compliance_public_key    = "fake-compliance-public-key"
+  langfuse_compliance_secret_key    = "fake-compliance-secret-key"
+  trusted_operator_identities       = ["risk-officer-1@hitl-test.internal", "risk-officer-2@hitl-test.internal"]
+  operator_oidc_issuer              = "https://idp.hitl-test.internal"
+  operator_oidc_audience            = "cage-compliance-bridge"
+  operator_jwks_uri                 = "https://idp.hitl-test.internal/.well-known/jwks.json"
+  operator_webauthn_rp_id           = "console.hitl-test.internal"
+  operator_webauthn_allowed_origins = ["https://console.hitl-test.internal"]
+  live_test_operator_principals     = ["user:qa-operator@hitl-test.internal"]
 }
 
 # ─── Staging, US_FED (the profile's own jurisdiction) ───────────────────────
@@ -87,10 +101,32 @@ run "us_staging_without_a_flag_refuses_an_empty_allowlist" {
   command = plan
 
   variables {
-    authorized_networks = []
+    authorized_networks    = []
+    enable_connect_gateway = false
   }
 
   expect_failures = [terraform_data.control_plane_access_guard]
+}
+
+run "us_staging_with_connect_gateway_allows_empty_allowlist_and_keeps_man_enabled" {
+  command = plan
+
+  variables {
+    authorized_networks           = []
+    enable_connect_gateway        = true
+    live_test_operator_principals = ["user:qa-operator@hitl-test.internal"]
+  }
+
+  assert {
+    condition = (
+      local.enforcing_posture &&
+      module.gke.master_authorized_networks_enabled &&
+      module.gke.master_authorized_cidrs == [] &&
+      !module.gke.master_authorized_gcp_public_cidrs_access_enabled &&
+      module.gke.master_authorized_private_endpoint_enforcement_enabled
+    )
+    error_message = "staging with Connect Gateway and empty authorized_networks must keep master_authorized_networks_config present (enabled) with zero cidr_blocks"
+  }
 }
 
 run "us_staging_without_a_flag_refuses_empty_compliance_keys" {
@@ -152,6 +188,7 @@ run "eu_staging_without_a_flag_refuses_an_empty_allowlist" {
     zone                   = "europe-west1-b"
     gpu_node_locations     = ["europe-west1-b", "europe-west1-c"]
     authorized_networks    = []
+    enable_connect_gateway = false
   }
 
   expect_failures = [terraform_data.control_plane_access_guard]
@@ -207,6 +244,7 @@ run "apac_staging_without_a_flag_refuses_an_empty_allowlist" {
     zone                   = "asia-southeast1-a"
     gpu_node_locations     = ["asia-southeast1-a", "asia-southeast1-b", "asia-southeast1-c"]
     authorized_networks    = []
+    enable_connect_gateway = false
   }
 
   expect_failures = [terraform_data.control_plane_access_guard]
@@ -233,7 +271,8 @@ run "us_prod_without_a_flag_keeps_the_allowlist" {
   command = plan
 
   variables {
-    environment = "prod"
+    environment                   = "prod"
+    live_test_operator_principals = []
   }
 
   assert {
@@ -246,8 +285,26 @@ run "us_prod_without_a_flag_refuses_an_empty_allowlist" {
   command = plan
 
   variables {
-    environment         = "prod"
-    authorized_networks = []
+    environment                   = "prod"
+    authorized_networks           = []
+    live_test_operator_principals = []
+  }
+
+  expect_failures = [terraform_data.control_plane_access_guard]
+}
+
+run "prod_with_explicit_connect_gateway_and_principals_still_refuses_empty_allowlist" {
+  command = plan
+
+  plan_options {
+    target = [module.gke]
+  }
+
+  variables {
+    environment                   = "prod"
+    authorized_networks           = []
+    enable_connect_gateway        = true
+    live_test_operator_principals = ["user:qa-operator@hitl-test.internal"]
   }
 
   expect_failures = [terraform_data.control_plane_access_guard]
@@ -260,6 +317,7 @@ run "us_prod_without_a_flag_refuses_empty_compliance_keys" {
     environment                    = "prod"
     langfuse_compliance_public_key = ""
     langfuse_compliance_secret_key = ""
+    live_test_operator_principals  = []
   }
 
   expect_failures = [terraform_data.poam_019_empty_key_guard]
@@ -271,11 +329,12 @@ run "eu_prod_without_a_flag_keeps_the_allowlist" {
   command = plan
 
   variables {
-    environment            = "prod"
-    cage_deployment_region = "EU_ECB"
-    region                 = "europe-west1"
-    zone                   = "europe-west1-b"
-    gpu_node_locations     = ["europe-west1-b", "europe-west1-c"]
+    environment                   = "prod"
+    cage_deployment_region        = "EU_ECB"
+    region                        = "europe-west1"
+    zone                          = "europe-west1-b"
+    gpu_node_locations            = ["europe-west1-b", "europe-west1-c"]
+    live_test_operator_principals = []
   }
 
   assert {
@@ -288,12 +347,13 @@ run "eu_prod_without_a_flag_refuses_an_empty_allowlist" {
   command = plan
 
   variables {
-    environment            = "prod"
-    cage_deployment_region = "EU_ECB"
-    region                 = "europe-west1"
-    zone                   = "europe-west1-b"
-    gpu_node_locations     = ["europe-west1-b", "europe-west1-c"]
-    authorized_networks    = []
+    environment                   = "prod"
+    cage_deployment_region        = "EU_ECB"
+    region                        = "europe-west1"
+    zone                          = "europe-west1-b"
+    gpu_node_locations            = ["europe-west1-b", "europe-west1-c"]
+    authorized_networks           = []
+    live_test_operator_principals = []
   }
 
   expect_failures = [terraform_data.control_plane_access_guard]
@@ -310,6 +370,7 @@ run "eu_prod_without_a_flag_refuses_empty_compliance_keys" {
     gpu_node_locations             = ["europe-west1-b", "europe-west1-c"]
     langfuse_compliance_public_key = ""
     langfuse_compliance_secret_key = ""
+    live_test_operator_principals  = []
   }
 
   expect_failures = [terraform_data.poam_019_empty_key_guard]
@@ -321,11 +382,12 @@ run "apac_prod_without_a_flag_keeps_the_allowlist" {
   command = plan
 
   variables {
-    environment            = "prod"
-    cage_deployment_region = "APAC_MAS"
-    region                 = "asia-southeast1"
-    zone                   = "asia-southeast1-a"
-    gpu_node_locations     = ["asia-southeast1-a", "asia-southeast1-b", "asia-southeast1-c"]
+    environment                   = "prod"
+    cage_deployment_region        = "APAC_MAS"
+    region                        = "asia-southeast1"
+    zone                          = "asia-southeast1-a"
+    gpu_node_locations            = ["asia-southeast1-a", "asia-southeast1-b", "asia-southeast1-c"]
+    live_test_operator_principals = []
   }
 
   assert {
@@ -338,12 +400,13 @@ run "apac_prod_without_a_flag_refuses_an_empty_allowlist" {
   command = plan
 
   variables {
-    environment            = "prod"
-    cage_deployment_region = "APAC_MAS"
-    region                 = "asia-southeast1"
-    zone                   = "asia-southeast1-a"
-    gpu_node_locations     = ["asia-southeast1-a", "asia-southeast1-b", "asia-southeast1-c"]
-    authorized_networks    = []
+    environment                   = "prod"
+    cage_deployment_region        = "APAC_MAS"
+    region                        = "asia-southeast1"
+    zone                          = "asia-southeast1-a"
+    gpu_node_locations            = ["asia-southeast1-a", "asia-southeast1-b", "asia-southeast1-c"]
+    authorized_networks           = []
+    live_test_operator_principals = []
   }
 
   expect_failures = [terraform_data.control_plane_access_guard]
@@ -360,6 +423,7 @@ run "apac_prod_without_a_flag_refuses_empty_compliance_keys" {
     gpu_node_locations             = ["asia-southeast1-a", "asia-southeast1-b", "asia-southeast1-c"]
     langfuse_compliance_public_key = ""
     langfuse_compliance_secret_key = ""
+    live_test_operator_principals  = []
   }
 
   expect_failures = [terraform_data.poam_019_empty_key_guard]
@@ -372,9 +436,10 @@ run "dev_with_a_flag_refuses_an_empty_allowlist" {
   command = plan
 
   variables {
-    environment         = "dev"
-    enforce_in_dev      = true
-    authorized_networks = []
+    environment            = "dev"
+    enforce_in_dev         = true
+    authorized_networks    = []
+    enable_connect_gateway = false
   }
 
   expect_failures = [terraform_data.control_plane_access_guard]
@@ -390,10 +455,46 @@ run "targeted_module_gke_plan_still_refuses_empty_allowlist" {
   }
 
   variables {
-    authorized_networks = []
+    authorized_networks    = []
+    enable_connect_gateway = false
   }
 
   expect_failures = [terraform_data.control_plane_access_guard]
+}
+
+run "targeted_module_gke_plan_with_empty_principals_refuses_empty_allowlist" {
+  command = plan
+
+  plan_options {
+    target = [module.gke]
+  }
+
+  variables {
+    authorized_networks           = []
+    enable_connect_gateway        = true
+    live_test_operator_principals = []
+  }
+
+  expect_failures = [terraform_data.control_plane_access_guard]
+}
+
+run "targeted_module_gke_plan_with_connect_gateway_allows_empty_allowlist" {
+  command = plan
+
+  plan_options {
+    target = [module.gke]
+  }
+
+  variables {
+    authorized_networks           = []
+    enable_connect_gateway        = true
+    live_test_operator_principals = ["user:qa-operator@hitl-test.internal"]
+  }
+
+  assert {
+    condition     = local.enforcing_posture && length(var.authorized_networks) == 0 && local.connect_gateway_enabled && local.live_verifier_enabled
+    error_message = "targeted module.gke plan with Connect Gateway and named verifier principals must allow empty authorized_networks past control_plane_access_guard"
+  }
 }
 
 run "targeted_module_app_secrets_plan_still_refuses_empty_compliance_keys" {

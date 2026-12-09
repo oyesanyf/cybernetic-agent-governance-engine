@@ -110,9 +110,9 @@ REGISTRY="gcr.io/${PROJECT_ID}"
 # local.required_image_digests in infra/targets/gcp-gke/main.tf.
 FIRST_PARTY_IMAGES=(
   "gateway"
-  "agentsight-ui"
   "compliance-bridge"
   "governed-financial-advisor"
+  "nemo-guardrails"
   "vllm-streamer"
   "lula"
   "inference-stub"

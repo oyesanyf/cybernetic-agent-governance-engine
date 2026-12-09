@@ -22,14 +22,18 @@ concurrency:
 
 
 # Triggers on pushes to main that touch shared governance/compliance modules
-# (per AGENTS.md Architecture & Design Standards — these paths deploy to all
-# three regional postures simultaneously: US_FED, EU_ECB, APAC_MAS).
+# or plugin overlays across all three regional postures (US_FED, EU_ECB, APAC_MAS).
+# PR-blocking regional & overlay-collision tests run inside `pytest-logic`;
+# this workflow runs post-merge full regional marker suites with
+# `continue-on-error: false` for all three regions.
 on:
   push:
     branches: [main]
     paths:
       - 'config/compliance/**'
       - 'config/thresholds/**'
+      - 'src/cage_*/config/compliance/**'
+      - 'src/cage_*/config/thresholds/**'
       - 'src/gateway/governance/**'
       - 'src/compliance_bridge/**'
   workflow_dispatch:
@@ -60,7 +64,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install uv
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

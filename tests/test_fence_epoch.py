@@ -24,13 +24,55 @@ if a replica hasn't replicated the latest epoch, reads from that replica
 will return a regressed epoch, which we detect and reject (fail-closed).
 """
 
+import asyncio
+import json
 import os
+import subprocess
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 # Markers for test categorization
 pytestmark = [pytest.mark.local, pytest.mark.unit]
+
+
+def _read_cbf_module_flags(
+    *,
+    env_overrides: dict[str, str | None],
+) -> dict[str, object]:
+    """Import ``cbf_engine`` in a fresh interpreter and return env-initialized constants.
+
+    Avoids ``importlib.reload(cbf_engine)`` inside a shared pytest-xdist worker,
+    which replaces ``GroundTruthUnavailableError`` / ``GroundTruthIntegrityError`` /
+    ``GroundTruthRejectedError`` / ``CBFInitializationError`` with new class
+    objects and breaks ``except`` matching in already-imported callers.
+    """
+    env = os.environ.copy()
+    for key, val in env_overrides.items():
+        if val is None:
+            env.pop(key, None)
+        else:
+            env[key] = val
+    raw = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json; "
+                "import src.gateway.governance.safety.cbf_engine as m; "
+                "print(json.dumps({"
+                "'fence_epoch_enabled': m._FENCE_EPOCH_ENABLED, "
+                "'wait_replicas': m._WAIT_REPLICAS, "
+                "'wait_timeout_ms': m._WAIT_TIMEOUT_MS"
+                "}))"
+            ),
+        ],
+        env=env,
+        text=True,
+        timeout=30,
+    ).strip()
+    return json.loads(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -140,9 +182,20 @@ class TestFenceEpochIncrements:
 
     @pytest.mark.asyncio
     async def test_fence_epoch_increments_on_atomic_verify_and_commit(
-        self, cbf_instance, mock_redis_client
+        self, cbf_instance, mock_redis_client, monkeypatch: pytest.MonkeyPatch
     ):
         """R-05: Fence epoch must increment on atomic_verify_and_commit() call."""
+        from tests.fixtures.enforcing_bootstrap import (
+            install_hermetic_enforcing_bootstrap,
+            seed_signed_cash_snapshot,
+        )
+
+        boot = install_hermetic_enforcing_bootstrap(monkeypatch)
+        await asyncio.to_thread(seed_signed_cash_snapshot, boot, cash_balance=100_000.0)
+        monkeypatch.setattr(
+            "src.gateway.governance.safety.cbf_engine.sync_redis_client",
+            boot.sync_redis,
+        )
         with patch(
             "src.gateway.governance.safety.cbf_engine.redis_client", mock_redis_client
         ):
@@ -207,75 +260,106 @@ class TestFenceEpochRegressionDetection:
         assert reason == "OK"
 
     @pytest.mark.asyncio
-    async def test_epoch_regression_returns_none_balance(
-        self, cbf_instance, mock_redis_client
-    ):
-        """R-05: When epoch regresses, _read_cbf_state_atomic returns None balance."""
+    async def test_epoch_regression_returns_none_balance(self, cbf_instance):
+        """R-05: When epoch regresses on reconciled path, _read_cbf_state_atomic returns None balance."""
+        fakeredis = pytest.importorskip("fakeredis.aioredis")
+        fake_redis = fakeredis.FakeRedis(decode_responses=True)
+        await fake_redis.set("safety:current_cash", "100000.0")
+        await fake_redis.set("safety:fence_epoch", "50")
+        await fake_redis.set("safety:fence_epoch_hwm", "50")
+
+        mock_redis_mod = MagicMock()
+        mock_redis_mod.get_raw_client = MagicMock(return_value=fake_redis)
+
+        verified = MagicMock(
+            is_valid=True,
+            signature="valid-sig",
+            kms_key_id="reconciler-kid",
+            signing_algorithm="gcp_kms",
+            sequence=1,
+            state_scalar=100_000.0,
+            source="plaid",
+            verified_at=1_700_000_000.0,
+            invariant_id="finance.cash_balance",
+        )
+
         with (
             patch(
                 "src.gateway.governance.safety.cbf_engine.redis_client",
-                mock_redis_client,
+                mock_redis_mod,
             ),
             patch(
                 "src.gateway.governance.safety.cbf_engine._FENCE_EPOCH_ENABLED", True
             ),
-        ):
-            # Set last seen epoch higher
-            cbf_instance._last_seen_epoch = 100
-
-            # Mock the pipeline to return regressed epoch
-            pipeline_mock = MagicMock()
-            pipeline_mock.get = MagicMock()
-            pipeline_mock.execute = AsyncMock(
-                return_value=["100000.0", "50"]  # epoch 50 < 100
-            )
-            pipeline_mock.__aenter__ = AsyncMock(return_value=pipeline_mock)
-            pipeline_mock.__aexit__ = AsyncMock(return_value=None)
-            mock_redis_client.get_raw_client = MagicMock(return_value=mock_redis_client)
-            mock_redis_client.pipeline = MagicMock(return_value=pipeline_mock)
-
-            # Mock reconciliation to fail so we hit self-reported path
-            with patch(
+            patch(
+                "src.gateway.governance.safety.cbf_engine._REPLAY_DEFENSE_ENABLED",
+                False,
+            ),
+            patch(
                 "src.gateway.governance.safety.cbf_engine.asyncio.to_thread",
-                side_effect=Exception("mock reconciliation failure"),
-            ):
-                state = await cbf_instance._read_cbf_state_atomic()
+                AsyncMock(return_value=verified),
+            ),
+            patch(
+                "src.gateway.governance.reconciliation.trust.verify_snapshot_signature",
+                return_value=True,
+            ),
+        ):
+            cbf_instance._last_seen_epoch = 100
+            state = await cbf_instance._read_cbf_state_atomic()
 
             assert state["current_cash"] is None
             assert state["source"] == "epoch_regression"
             assert state["fence_epoch"] == 50
 
     @pytest.mark.asyncio
-    async def test_verify_action_rejects_on_epoch_regression(
-        self, cbf_instance, mock_redis_client
-    ):
+    async def test_verify_action_rejects_on_epoch_regression(self, cbf_instance):
         """R-05: verify_action must reject when epoch has regressed."""
+        fakeredis = pytest.importorskip("fakeredis.aioredis")
+        fake_redis = fakeredis.FakeRedis(decode_responses=True)
+        await fake_redis.set("safety:current_cash", "100000.0")
+        await fake_redis.set("safety:fence_epoch", "50")
+        await fake_redis.set("safety:fence_epoch_hwm", "50")
+
+        mock_redis_mod = MagicMock()
+        mock_redis_mod.get_raw_client = MagicMock(return_value=fake_redis)
+
+        verified = MagicMock(
+            is_valid=True,
+            signature="valid-sig",
+            kms_key_id="reconciler-kid",
+            signing_algorithm="gcp_kms",
+            sequence=1,
+            state_scalar=100_000.0,
+            source="plaid",
+            verified_at=1_700_000_000.0,
+            invariant_id="finance.cash_balance",
+        )
+
         with (
             patch(
                 "src.gateway.governance.safety.cbf_engine.redis_client",
-                mock_redis_client,
+                mock_redis_mod,
             ),
             patch(
                 "src.gateway.governance.safety.cbf_engine._FENCE_EPOCH_ENABLED", True
             ),
+            patch(
+                "src.gateway.governance.safety.cbf_engine._REPLAY_DEFENSE_ENABLED",
+                False,
+            ),
+            patch(
+                "src.gateway.governance.safety.cbf_engine.asyncio.to_thread",
+                AsyncMock(return_value=verified),
+            ),
+            patch(
+                "src.gateway.governance.reconciliation.trust.verify_snapshot_signature",
+                return_value=True,
+            ),
         ):
             cbf_instance._last_seen_epoch = 100
-
-            pipeline_mock = MagicMock()
-            pipeline_mock.get = MagicMock()
-            pipeline_mock.execute = AsyncMock(return_value=["100000.0", "50"])
-            pipeline_mock.__aenter__ = AsyncMock(return_value=pipeline_mock)
-            pipeline_mock.__aexit__ = AsyncMock(return_value=None)
-            mock_redis_client.get_raw_client = MagicMock(return_value=mock_redis_client)
-            mock_redis_client.pipeline = MagicMock(return_value=pipeline_mock)
-
-            with patch(
-                "src.gateway.governance.safety.cbf_engine.asyncio.to_thread",
-                side_effect=Exception("mock"),
-            ):
-                result = await cbf_instance.verify_action(
-                    "execute_trade", {"amount": 1000.0}
-                )
+            result = await cbf_instance.verify_action(
+                "execute_trade", {"amount": 1000.0}
+            )
 
             assert "R-05 Fence epoch regression detected" in result
             assert "Fail-closed" in result
@@ -295,52 +379,25 @@ class TestFenceEpochDisabledByDefault:
         DEFAULT CHANGED (peer review Fix A2): Enabled by default to provide failover
         protection out-of-box. Operators can disable with CAGE_REDIS_SYNCHRONOUS_REPLICATION=false.
         """
-        # Save original and test with clean environment
-        original_env = os.environ.get("CAGE_REDIS_SYNCHRONOUS_REPLICATION")
-        try:
-            if "CAGE_REDIS_SYNCHRONOUS_REPLICATION" in os.environ:
-                del os.environ["CAGE_REDIS_SYNCHRONOUS_REPLICATION"]
-
-            # Re-import to get fresh flag evaluation
-            import importlib
-
-            import src.gateway.governance.safety.cbf_engine as cbf_module
-
-            importlib.reload(cbf_module)
-
-            # Fix A2: Default is now True for failover safety
-            assert cbf_module._FENCE_EPOCH_ENABLED is True
-        finally:
-            if original_env is not None:
-                os.environ["CAGE_REDIS_SYNCHRONOUS_REPLICATION"] = original_env
+        flags = _read_cbf_module_flags(
+            env_overrides={"CAGE_REDIS_SYNCHRONOUS_REPLICATION": None}
+        )
+        # Fix A2: Default is now True for failover safety
+        assert flags["fence_epoch_enabled"] is True
 
     def test_fence_epoch_flag_disabled_when_set_to_false(self):
         """R-05: CAGE_REDIS_SYNCHRONOUS_REPLICATION=false disables epoch validation."""
-        import importlib
-
-        import src.gateway.governance.safety.cbf_engine as cbf_module
-
-        original_env = os.environ.get("CAGE_REDIS_SYNCHRONOUS_REPLICATION")
-        try:
-            os.environ["CAGE_REDIS_SYNCHRONOUS_REPLICATION"] = "false"
-
-            importlib.reload(cbf_module)
-
-            assert cbf_module._FENCE_EPOCH_ENABLED is False
-        finally:
-            if original_env is not None:
-                os.environ["CAGE_REDIS_SYNCHRONOUS_REPLICATION"] = original_env
-            elif "CAGE_REDIS_SYNCHRONOUS_REPLICATION" in os.environ:
-                del os.environ["CAGE_REDIS_SYNCHRONOUS_REPLICATION"]
-            # Restore the module flags for later tests in this worker; without
-            # this reload _FENCE_EPOCH_ENABLED stays False process-wide.
-            importlib.reload(cbf_module)
+        flags = _read_cbf_module_flags(
+            env_overrides={"CAGE_REDIS_SYNCHRONOUS_REPLICATION": "false"}
+        )
+        assert flags["fence_epoch_enabled"] is False
 
     @pytest.mark.asyncio
     async def test_epoch_tracked_but_not_validated_when_disabled(
-        self, cbf_instance, mock_redis_client
+        self, cbf_instance, mock_redis_client, monkeypatch: pytest.MonkeyPatch
     ):
         """R-05: When disabled, epoch is tracked but not validated."""
+        monkeypatch.setenv("CAGE_ENV", "dev")
         with (
             patch(
                 "src.gateway.governance.safety.cbf_engine.redis_client",
@@ -653,9 +710,21 @@ class TestWaitCommandSupport:
 
     @pytest.mark.asyncio
     async def test_wait_integration_with_atomic_verify_and_commit(
-        self, cbf_instance, mock_redis_client
+        self, cbf_instance, mock_redis_client, monkeypatch: pytest.MonkeyPatch
     ):
         """Phase 4.3: atomic_verify_and_commit calls _sync_to_replicas when configured."""
+        from tests.fixtures.enforcing_bootstrap import (
+            install_hermetic_enforcing_bootstrap,
+            seed_signed_cash_snapshot,
+        )
+
+        boot = install_hermetic_enforcing_bootstrap(monkeypatch)
+        await asyncio.to_thread(seed_signed_cash_snapshot, boot, cash_balance=100_000.0)
+        monkeypatch.setattr(
+            "src.gateway.governance.safety.cbf_engine.sync_redis_client",
+            boot.sync_redis,
+        )
+        monkeypatch.setenv("CAGE_REDIS_WAIT_REPLICAS", "1")
         with (
             patch(
                 "src.gateway.governance.safety.cbf_engine.redis_client",
@@ -758,78 +827,28 @@ class TestWaitEnvironmentVariables:
         DEFAULT CHANGED (peer review Fix A1): Enabled by default (1 replica) to ensure
         durability before returning success to caller. Set CAGE_REDIS_WAIT_REPLICAS=0 to disable.
         """
-        original_env = os.environ.get("CAGE_REDIS_WAIT_REPLICAS")
-        try:
-            if "CAGE_REDIS_WAIT_REPLICAS" in os.environ:
-                del os.environ["CAGE_REDIS_WAIT_REPLICAS"]
-
-            import importlib
-
-            import src.gateway.governance.safety.cbf_engine as cbf_module
-
-            importlib.reload(cbf_module)
-
-            # Fix A1: Default is now 1 for durability
-            assert cbf_module._WAIT_REPLICAS == 1
-        finally:
-            if original_env is not None:
-                os.environ["CAGE_REDIS_WAIT_REPLICAS"] = original_env
+        flags = _read_cbf_module_flags(env_overrides={"CAGE_REDIS_WAIT_REPLICAS": None})
+        # Fix A1: Default is now 1 for durability
+        assert flags["wait_replicas"] == 1
 
     def test_wait_timeout_defaults_to_1000ms(self):
         """Phase 4.3: CAGE_REDIS_WAIT_TIMEOUT_MS defaults to 1000."""
-        original_env = os.environ.get("CAGE_REDIS_WAIT_TIMEOUT_MS")
-        try:
-            if "CAGE_REDIS_WAIT_TIMEOUT_MS" in os.environ:
-                del os.environ["CAGE_REDIS_WAIT_TIMEOUT_MS"]
-
-            import importlib
-
-            import src.gateway.governance.safety.cbf_engine as cbf_module
-
-            importlib.reload(cbf_module)
-
-            assert cbf_module._WAIT_TIMEOUT_MS == 1000
-        finally:
-            if original_env is not None:
-                os.environ["CAGE_REDIS_WAIT_TIMEOUT_MS"] = original_env
+        flags = _read_cbf_module_flags(
+            env_overrides={"CAGE_REDIS_WAIT_TIMEOUT_MS": None}
+        )
+        assert flags["wait_timeout_ms"] == 1000
 
     def test_wait_replicas_configurable(self):
         """Phase 4.3: CAGE_REDIS_WAIT_REPLICAS is configurable."""
-        original_env = os.environ.get("CAGE_REDIS_WAIT_REPLICAS")
-        try:
-            os.environ["CAGE_REDIS_WAIT_REPLICAS"] = "3"
-
-            import importlib
-
-            import src.gateway.governance.safety.cbf_engine as cbf_module
-
-            importlib.reload(cbf_module)
-
-            assert cbf_module._WAIT_REPLICAS == 3
-        finally:
-            if original_env is not None:
-                os.environ["CAGE_REDIS_WAIT_REPLICAS"] = original_env
-            elif "CAGE_REDIS_WAIT_REPLICAS" in os.environ:
-                del os.environ["CAGE_REDIS_WAIT_REPLICAS"]
+        flags = _read_cbf_module_flags(env_overrides={"CAGE_REDIS_WAIT_REPLICAS": "3"})
+        assert flags["wait_replicas"] == 3
 
     def test_wait_timeout_configurable(self):
         """Phase 4.3: CAGE_REDIS_WAIT_TIMEOUT_MS is configurable."""
-        original_env = os.environ.get("CAGE_REDIS_WAIT_TIMEOUT_MS")
-        try:
-            os.environ["CAGE_REDIS_WAIT_TIMEOUT_MS"] = "5000"
-
-            import importlib
-
-            import src.gateway.governance.safety.cbf_engine as cbf_module
-
-            importlib.reload(cbf_module)
-
-            assert cbf_module._WAIT_TIMEOUT_MS == 5000
-        finally:
-            if original_env is not None:
-                os.environ["CAGE_REDIS_WAIT_TIMEOUT_MS"] = original_env
-            elif "CAGE_REDIS_WAIT_TIMEOUT_MS" in os.environ:
-                del os.environ["CAGE_REDIS_WAIT_TIMEOUT_MS"]
+        flags = _read_cbf_module_flags(
+            env_overrides={"CAGE_REDIS_WAIT_TIMEOUT_MS": "5000"}
+        )
+        assert flags["wait_timeout_ms"] == 5000
 
 
 # ---------------------------------------------------------------------------

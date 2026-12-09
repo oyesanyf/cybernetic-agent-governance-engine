@@ -1,6 +1,6 @@
 # CAGE Agentic Scope Statement
 
-**Authority**: NIST AI 600-1 §2.5.1, §2.5.4 | SR 26-2 §3.1 | EO 14110 §4.2
+**Authority**: NIST AI 600-1 §2.7 | SR 26-2 §3.1 | EO 14110 §4.2
 **Version**: 2.1.1
 **Date**: 2026-08-05
 
@@ -29,7 +29,7 @@ The authorized action space is enforced at three independent layers:
 1. **OPA Policy Engine** (`src/gateway/governance/langgraph_harness/opa_node_factory.py`):
    Evaluates every tool call against `src/cage_finance/opa/trade_governance.rego`
    (package `trade.governance`). Any tool not explicitly listed in the `allowed_roles` set is
-   denied with a `GovernanceError`. System-level authorization is enforced by `deployment/system_authz.rego`.
+   denied with a `GovernanceError`. Domain-specific policies live in `src/cage_<domain>/opa/`, universal confidence floors run in kernel `ConfidenceStage` (`src/gateway/governance/governor/stages/confidence.py`), and caller admission is enforced by Linkerd `AuthorizationPolicy` (`infra/modules/gateway/mesh-policy/templates/policy.yaml`).
 
 2. **Routing Seal** (`src/gateway/governance/routing_seal.py`):
    Every approved governance decision is sealed with a KMS-signed JWT bound to the
@@ -66,8 +66,7 @@ Two thresholds apply (`CTRL_AGT_001`):
 - **Universal band** (`config/governance_thresholds.json` → `confidence.agent_threshold` 0.95 /
   `confidence.defer_floor` 0.70), identical in every region:
   `src/gateway/governance/governor/stages/confidence.py` (Tier 2) passes ≥ 0.95, asks for approval
-  (REQUIRE_APPROVAL) in 0.70–0.95 and defers below 0.70, for every action. OPA `system_authz.rego`
-  (`confidence_sufficient`, ≥ 0.95 for `execute_trade`) repeats the 0.95 floor.
+  (`REQUIRE_APPROVAL`) in 0.70–0.95, and defers below 0.70 for every action.
 - **Regional trade floor** (`domains.finance.confidence.min_trade_confidence.value`): 0.95 globally, raised by
   the region's `config/thresholds/{REGION}_BASELINE.json` overlay to 0.96 (`APAC_MAS`) and 0.97
   (`EU_ECB`). `src/cage_finance/tiers/trade_confidence_tier.py` enforces it for trade execution with the
@@ -124,7 +123,7 @@ workload identity (`src/gateway/server/workload_identity.py`) and mesh-level
 
 - **Linkerd Workload Identity (`l5d-client-id`)**: `<sa>.<ns>.serviceaccount.identity.linkerd.<trust-domain>` set by the pod-local Linkerd inbound proxy
 - **Trusted Caller Allowlist**: `CAGE_TRUSTED_CLIENT_IDENTITIES` enforced fail-closed (403/401) in every environment
-- **Action Scope**: evaluated per request by OPA RBAC (`deployment/system_authz.rego`), domain Rego policies, and `governor.claimed_actions`
+- **Action Scope**: evaluated per request by domain Rego policies (`src/cage_<domain>/opa/`), kernel `ConfidenceStage`, and `governor.claimed_actions`
 
 ### 3.3 Trust Hierarchy
 
@@ -153,7 +152,7 @@ and are logged to the UCA WORM ledger.
 ### 3.5 No Peer-to-Peer Agent Calls
 
 CAGE does not implement peer-to-peer agent communication. All inter-component
-calls are mediated by the gateway. This eliminates the NIST AI 600-1 §2.5.3 risk
+calls are mediated by the gateway. This eliminates the NIST AI 600-1 §2.7 risk
 of unverified inter-agent trust propagation.
 
 ---
@@ -162,17 +161,17 @@ of unverified inter-agent trust propagation.
 
 | Mechanism | File | NIST AI 600-1 Control |
 |---|---|---|
-| OPA policy evaluation | `src/gateway/governance/langgraph_harness/opa_node_factory.py` | §2.5.1 |
-| Trade governance policy | `src/cage_finance/opa/trade_governance.rego` | §2.5.1 |
-| Routing seal verification | `src/gateway/governance/routing_seal.py` | §2.5.4 |
+| OPA policy evaluation | `src/gateway/governance/langgraph_harness/opa_node_factory.py` | §2.7 |
+| Trade governance policy | `src/cage_finance/opa/trade_governance.rego` | §2.7 |
+| Routing seal verification | `src/gateway/governance/routing_seal.py` | §2.7 |
 | CausalGatekeeper | `src/gateway/governance/causal/gatekeeper.py` | §2.3 |
-| ConsensusEngine & finance consensus tier | `src/gateway/governance/consensus/engine.py`, `src/cage_finance/tiers/consensus_tier.py` | §2.5.2 |
-| DeferQueue dual-control approval & deferral | `src/gateway/governance/defer_queue.py`, `src/gateway/governance/governor/stages/confidence.py` | §2.5.2 |
-| Control Barrier Function | `src/gateway/governance/safety/cbf_engine.py` | §2.5.4 |
+| ConsensusEngine & finance consensus tier | `src/gateway/governance/consensus/engine.py`, `src/cage_finance/tiers/consensus_tier.py` | §2.7 |
+| DeferQueue dual-control approval & deferral | `src/gateway/governance/defer_queue.py`, `src/gateway/governance/governor/stages/confidence.py` | §2.7 |
+| Control Barrier Function | `src/gateway/governance/safety/cbf_engine.py` | §2.7 |
 | Confabulation scorer | `src/gateway/governance/confabulation_scorer.py` | §2.1 |
 | Prompt injection detector | `src/gateway/governance/prompt_injection_detector.py` | §2.3 |
 | NeMo CBRN rails | `src/integrations/nemo/colang/cbrn_rails.co` | §2.6 |
-| FTRA Reachability Gate | `src/gateway/governance/ftra/node_factory.py` | §2.5.4 |
+| FTRA Reachability Gate | `src/gateway/governance/ftra/node_factory.py` | §2.7 |
 
 ---
 
@@ -250,20 +249,16 @@ in the DeferQueue.
 
 ## 7. Regional HITL SLA Requirements
 
-CAGE defines region-specific HITL resolution SLAs based on the active deployment region
-(`CAGE_DEPLOYMENT_REGION`) via `HITL_SLA_HOURS` and `HITL_CITATIONS` in
-`src/gateway/governance/constants.py` (with `HITL_SLA_HOURS_DEFAULT` and
-`HITL_CITATION_DEFAULT` as fallbacks):
+CAGE uses a unified **4.0-hour internal operational SLA** matching `DeferQueue._DEFAULT_TTL` (`14,400` s) across all three jurisdictions while retaining distinct legal bases in `config/compliance/*_BASELINE.json` (loaded into `HITL_SLA_HOURS` and `HITL_CITATIONS` in `src/gateway/governance/constants.py`; `HITL_SLA_HOURS_DEFAULT` and `HITL_CITATION_DEFAULT` are dormant fallbacks per `POAM-2026-129`):
 
-| Region | SLA | Regulatory Authority |
+| Region | Internal SLA | Governing Legal Basis (No Statutory Hour Deadline) |
 |---|---|---|
-| `US_FED` | **4 hours** | SR 26-2 §3.2 |
-| `EU_ECB` | **2 hours** | DORA Art. 10 |
-| `APAC_MAS` | **1 hour** | MAS FEAT §3.2 |
-| *(default/unset)* | **4 hours** | ISO 42001 §A.8.4 fallback |
+| `US_FED` | **4.0 hours** (matches `_DEFAULT_TTL`) | **NIST AI 600-1 §2.7** (`SR 26-2` Footnote 3 excludes agentic AI) |
+| `EU_ECB` | **4.0 hours** (matches `_DEFAULT_TTL`) | **EU AI Act Art. 14** / **GDPR Art. 22(3)** |
+| `APAC_MAS` | **4.0 hours** (matches `_DEFAULT_TTL`) | **MAS FEAT Principle 7**, **MAS FEAT Principle 10**, **MAS FEAT Principle 11** |
+| *(default/unset)* | **4.0 hours** | **ISO/IEC 42001 §A.8.4** dormant fallback |
 
-SLA constants are loaded at startup in `src/gateway/governance/constants.py` (`HITL_SLA_HOURS`, `HITL_CITATIONS`).
-SR 26-2 §3.2 (4-hour SLA) has no legal force outside `US_FED` deployments.
+`HITL_SLA_HOURS` and `HITL_CITATIONS` are loaded at startup in `src/gateway/governance/constants.py`; runtime ticket expiry in `DeferQueue` is uniformly `4.0` hours (`_DEFAULT_TTL = 3600 * 4`).
 
 ---
 
@@ -271,10 +266,10 @@ SR 26-2 §3.2 (4-hour SLA) has no legal force outside `US_FED` deployments.
 
 | SR 26-2 Requirement | CAGE Implementation | Evidence |
 |---|---|---|
-| §2.5.1 Authorized action space | OPA policy + routing seal | `opa_node_factory.py`, `routing_seal.py` |
-| §2.5.2 Human oversight | ConsensusEngine + ConsensusTierPlugin + DeferQueue | `src/gateway/governance/consensus/engine.py`, `src/cage_finance/tiers/consensus_tier.py`, `src/gateway/governance/defer_queue.py` |
-| §2.5.3 Inter-agent trust | Gateway-only orchestration + Linkerd mesh policy | `hybrid_server.py`, `workload_identity.py` |
-| §2.5.4 Scope limitation | CausalGatekeeper + OPA + FTRA gate | `src/gateway/governance/causal/gatekeeper.py`, `src/gateway/governance/ftra/node_factory.py` |
+| §2.7 Authorized action space | OPA policy + routing seal | `opa_node_factory.py`, `routing_seal.py` |
+| §2.7 Human oversight | ConsensusEngine + ConsensusTierPlugin + DeferQueue | `src/gateway/governance/consensus/engine.py`, `src/cage_finance/tiers/consensus_tier.py`, `src/gateway/governance/defer_queue.py` |
+| §2.7 Inter-agent trust | Gateway-only orchestration + Linkerd mesh policy | `hybrid_server.py`, `workload_identity.py` |
+| §2.7 Scope limitation | CausalGatekeeper + OPA + FTRA gate | `src/gateway/governance/causal/gatekeeper.py`, `src/gateway/governance/ftra/node_factory.py` |
 | §3.1 Scope statement | This document | `docs/governance/AGENTIC_SCOPE_STATEMENT.md` |
 | §3.2 HITL SLA (4 hours) | DeferQueue TTL + regional SLA tables | `src/gateway/governance/defer_queue.py`, `src/gateway/governance/constants.py` |
 | §4.1 Agent identity | Linkerd mTLS workload identity (`l5d-client-id`) | `workload_identity.py` |
@@ -282,5 +277,5 @@ SR 26-2 §3.2 (4-hour SLA) has no legal force outside `US_FED` deployments.
 ---
 
 *Document end — CAGE Agentic Scope Statement v2.1.0*
-*Authority: NIST AI 600-1 §2.5, SR 26-2 §3.1, EO 14110 §4.2*
+*Authority: NIST AI 600-1 §2.7, SR 26-2 §3.1, EO 14110 §4.2*
 *Next review: 2026-11-05 (quarterly) or upon any SR 26-2 amendment*

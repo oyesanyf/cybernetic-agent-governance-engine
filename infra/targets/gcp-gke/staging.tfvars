@@ -34,7 +34,7 @@
 #   - enable_cmek=true (requires KMS key — set kms_key_id in terraform.auto.tfvars)
 #   - enable_pod_security_standards=true (restricted)
 #   - enable_private_nodes=true
-#   - Authorized networks: operator CIDRs only, never 0.0.0.0/0 (an untargeted plan refuses it, POAM-2026-126; -target skips that, POAM-2026-180)
+#   - Authorized networks: operator CIDRs only, never 0.0.0.0/0 (refused in both untargeted plans and -target=module.gke, POAM-2026-126 / POAM-2026-180; a partial list still drops omitted live CIDRs)
 #   - enable_deletion_protection=false (ephemeral — can be destroyed)
 #
 # What this proves:
@@ -120,8 +120,11 @@ enable_fqdn_network_policy = true
 # Supply them with TF_VAR_authorized_networks or a --var-file after this profile:
 #   export TF_VAR_authorized_networks='[{cidr="203.0.113.10/32",display_name="deployer egress"}]'
 # Terraform's kubernetes and helm providers use the public endpoint, so the machine
-# running terraform must be on the list. An untargeted staging plan refuses an empty
-# list or a /0 whatever flag is set (POAM-2026-126, POAM-2026-181; -target=module.gke skips it, POAM-2026-180).
+# running terraform must be on the list. Every staging plan (including
+# -target=module.gke, because module.gke depends on control_plane_access_guard)
+# refuses an empty list or a /0 whatever flag is set (POAM-2026-126, POAM-2026-181,
+# POAM-2026-180). The residual lockout risk is supplying a partial non-empty list,
+# which satisfies the guard while dropping omitted live CIDRs on apply.
 # The cluster's own node, Pod and Service ranges can always reach the control plane.
 
 # ─── Cost Optimization (Staging: Dev-Scale Hardware) ──────────────────────────
@@ -239,14 +242,19 @@ memorystore_app_instance_id        = "cage-valkey-app-staging-v3"
 #   The precondition will FAIL if these match langfuse_public_key / langfuse_secret_key
 #   in staging (local.enforcing_posture, POAM-2026-181).
 
-# ─── Human HITL Operator Identity (POAM-2026-196) ─────────────────────────────
-# Non-secret human OIDC allowlist and trust-anchor defaults; override in
-# terraform.auto.tfvars with your organization's real IdP issuer, JWKS URI, and
-# human risk-officer sub claims before production cutover.
-trusted_operator_identities = [
-  "risk-officer-primary@example.com",
-  "risk-officer-secondary@example.com",
-]
-operator_oidc_issuer   = "https://idp.cage.example"
-operator_oidc_audience = "cage-compliance-bridge"
-operator_jwks_uri      = "https://idp.cage.example/.well-known/jwks.json"
+# ─── Human HITL Operator Identity (POAM-2026-196 / POAM-2026-275) ──────────────
+# Supply real organization human OIDC allowlist and trust-anchor values plus
+# non-example WebAuthn RP ID / origins in gitignored terraform.auto.tfvars or via
+# TF_VAR_* before planning; .example placeholders are refused at plan time:
+#   trusted_operator_identities       = ["risk-officer-1@corp.internal", "risk-officer-2@corp.internal"]
+#   operator_oidc_issuer              = "https://idp.corp.internal"
+#   operator_oidc_audience            = "cage-compliance-bridge"
+#   operator_jwks_uri                 = "https://idp.corp.internal/.well-known/jwks.json"
+#   operator_webauthn_rp_id           = "console.corp.internal"
+#   operator_webauthn_allowed_origins = ["https://console.corp.internal"]
+#
+# ─── Connect Gateway & Live-Test Verifier (POAM-2026-285 / POAM-2026-307) ──────
+# Non-prod enables Fleet Connect Gateway by default and fails closed at plan time
+# unless live_test_operator_principals declares 1-3 operator principals in
+# terraform.auto.tfvars (or enable_connect_gateway = false disables Connect Gateway):
+#   live_test_operator_principals = ["user:<operator>@corp.internal"]

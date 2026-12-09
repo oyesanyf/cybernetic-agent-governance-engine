@@ -101,6 +101,7 @@ from src.gateway.server.workload_identity import (
     IdentityPolicy,
     WorkloadIdentityMiddleware,
 )
+from tests.fixtures.enforcing_bootstrap import install_hermetic_enforcing_bootstrap
 from tests.fixtures.telemetry_canary import CanaryCapture, leaks
 
 pytestmark = [pytest.mark.unit, pytest.mark.local]
@@ -163,11 +164,13 @@ def _setup_proxy_env(
         "src.gateway.governance.evidence.stream.is_evidence_chain_blocking",
         lambda: False,
     )
+    quarantine_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     monkeypatch.setattr(
-        inference_proxy.inference_app.state, "redis", None, raising=False
+        inference_proxy.inference_app.state, "redis", quarantine_redis, raising=False
     )
     monkeypatch.setattr(
-        "src.gateway.governance.quarantine_actuator._default_quarantine_redis", None
+        "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+        quarantine_redis,
     )
     return {
         "app": inference_proxy.inference_app,
@@ -557,12 +560,12 @@ class TestKC05AndKC09QuotaAndBounds:
             )
             assert resp.status_code == 200
             assert (
-                deps["quota"].check_and_increment.call_args.kwargs["token_delta"] == 600
+                deps["quota"].check_and_increment.call_args.kwargs["token_delta"] == 602
             )
             sent_body = stream_client.stream.call_args.kwargs["json"]
             assert sent_body["stream_options"]["include_usage"] is True
             deps["quota"].reconcile_actual_tokens.assert_awaited_once_with(
-                ADVISOR_ID, 600, 16
+                ADVISOR_ID, 602, 16
             )
 
             for bad_payload in (
@@ -792,7 +795,16 @@ class TestKC06McpSanitizerWiring:
     ) -> None:
         from starlette.requests import Request
 
+        install_hermetic_enforcing_bootstrap(monkeypatch)
         monkeypatch.setenv("CAGE_TRUSTED_CLIENT_IDENTITIES", ADVISOR_ID)
+        quarantine_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        monkeypatch.setattr(
+            mcp_tool_server.app.state, "redis", quarantine_redis, raising=False
+        )
+        monkeypatch.setattr(
+            "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+            quarantine_redis,
+        )
         get_shared_rate_limiter().clear()
 
         async def _poisoned_tool(**_kwargs: Any) -> str:
@@ -854,7 +866,16 @@ class TestKC06McpSanitizerWiring:
             GovernanceBlockedError,
         )
 
+        install_hermetic_enforcing_bootstrap(monkeypatch)
         monkeypatch.setenv("CAGE_TRUSTED_CLIENT_IDENTITIES", ADVISOR_ID)
+        quarantine_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        monkeypatch.setattr(
+            mcp_tool_server.app.state, "redis", quarantine_redis, raising=False
+        )
+        monkeypatch.setattr(
+            "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+            quarantine_redis,
+        )
         get_shared_rate_limiter().clear()
 
         scope = {
@@ -914,10 +935,10 @@ class TestKC06McpSanitizerWiring:
             assert "123-45-6789" not in res_sgv["error"]
             assert was_request_refused() is True
 
-        # 3. UnsettledDuplicate -> HTTP 200 structured ERROR by exception type
+        # 3. UnsettledDuplicate -> HTTP 200 structured ERROR, not a policy refusal (POAM-2026-232)
         async def _unsettled_dup_tool(**_kwargs: Any) -> str:
             raise UnsettledDuplicate(
-                "IN_FLIGHT: transaction_id 22222222-2222-4222-8222-222222222222 already submitted"
+                "IN_FLIGHT: idempotency_key 22222222-2222-4222-8222-222222222222 already submitted"
             )
 
         monkeypatch.setattr(
@@ -930,8 +951,10 @@ class TestKC06McpSanitizerWiring:
             assert res_dup.status_code == 200
             assert res_dup["status"] == "ERROR"
             assert res_dup["error_type"] == "UnsettledDuplicate"
+            assert res_dup["actuation_outcome"] == "UNKNOWN"
+            assert res_dup["may_have_executed"] is True
             assert "IN_FLIGHT" in res_dup["error"]
-            assert was_request_refused() is True
+            assert was_request_refused() is False
 
         # 4. GovernanceBlockedError (PermissionError subclass) -> attributed HTTP 403
         proof_hex = "a" * 64

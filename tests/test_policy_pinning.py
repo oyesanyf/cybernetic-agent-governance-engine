@@ -156,6 +156,24 @@ def _installed_governor():
         del governance_app.state.governor
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_enforcing_middleware(monkeypatch: pytest.MonkeyPatch):
+    import fakeredis.aioredis
+
+    from tests.fixtures.enforcing_bootstrap import install_hermetic_enforcing_bootstrap
+
+    install_hermetic_enforcing_bootstrap(monkeypatch)
+    quarantine_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    prev_redis = getattr(governance_app.state, "redis", None)
+    governance_app.state.redis = quarantine_redis
+    monkeypatch.setattr(
+        "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+        quarantine_redis,
+    )
+    yield
+    governance_app.state.redis = prev_redis
+
+
 def test_middleware_validate_action_version_matching(registry):
     """FastAPI validate-action endpoint should pass when correct version_id is provided."""
     client = TestClient(governance_app, raise_server_exceptions=False)
@@ -217,8 +235,10 @@ def test_middleware_validate_action_version_mismatch_returns_403(registry):
                 },
             )
             assert resp.status_code == 403
-            assert resp.json()["verdict"] == "DENIED"
-            assert "Substrate Policy Drift" in resp.json()["violations"][0]
+            envelope = resp.json()
+            assert envelope["envelope_version"] == "3.0"
+            assert envelope["payload"]["verdict"] == "DENIED"
+            assert "Substrate Policy Drift" in envelope["payload"]["violations"][0]
             mock_emit.assert_awaited_once()
 
 
@@ -249,11 +269,15 @@ def test_policy_version_get_endpoint(registry):
 
 @pytest.mark.asyncio
 async def test_gateway_client_recovery_loop_on_policy_drift():
-    """GatewayClient should fetch active version and retry once on 403 Substrate drift."""
+    """preview_trade_with_drift_revalidation should fetch active version and retry once on verified 403 Substrate drift."""
     import json
 
     import httpx
+    from cage_client import GovernanceDecision
 
+    from src.governed_financial_advisor.graph.governance.tool_guard import (
+        preview_trade_with_drift_revalidation,
+    )
     from src.governed_financial_advisor.infrastructure.gateway_client import (
         GatewayClient,
     )
@@ -266,7 +290,7 @@ async def test_gateway_client_recovery_loop_on_policy_drift():
         calls.append((request.method, request.url.path))
         if request.url.path == "/governance/policy-version":
             return httpx.Response(200, json={"active_hash": "fresh-hash-12345"})
-        pins.append(json.loads(request.content)["policy_version_id"])
+        pins.append(json.loads(request.content).get("policy_version_id"))
         if len(pins) == 1:
             return httpx.Response(
                 status_code=403,
@@ -291,13 +315,16 @@ async def test_gateway_client_recovery_loop_on_policy_drift():
         base_url="http://localhost:8080",
     )
     try:
-        res = await client.validate_action(
-            action="execute_trade",
-            params={"amount": 100},
-            policy_version_id="stale-hash",
+        sdk = await client.sdk_client()
+        res = await preview_trade_with_drift_revalidation(
+            sdk,
+            "execute_trade",
+            {"amount": 100},
+            "governed-financial-advisor",
+            {"policy_version_id": "stale-hash"},
         )
 
-        assert res["verdict"] == "ALLOW"
+        assert res.decision is GovernanceDecision.ALLOWED
         # Two previews around one discovery GET; the replay carries the fresh pin.
         assert calls == [
             ("POST", "/governance/validate-action"),
@@ -326,7 +353,11 @@ async def test_gateway_client_does_not_replay_unevidenced_policy_drift_403(
     import json
 
     import httpx
+    from cage_client import CageGatewayError, GovernanceDecision
 
+    from src.governed_financial_advisor.graph.governance.tool_guard import (
+        preview_trade_with_drift_revalidation,
+    )
     from src.governed_financial_advisor.infrastructure.gateway_client import (
         GatewayClient,
     )
@@ -371,7 +402,7 @@ async def test_gateway_client_does_not_replay_unevidenced_policy_drift_403(
         calls.append((request.method, request.url.path))
         if request.url.path == "/governance/policy-version":
             return httpx.Response(200, json={"active_hash": "attacker-pin"})
-        pins.append(json.loads(request.content)["policy_version_id"])
+        pins.append(json.loads(request.content).get("policy_version_id"))
         return responses[case_id]
 
     GatewayClient._instance = None
@@ -381,14 +412,95 @@ async def test_gateway_client_does_not_replay_unevidenced_policy_drift_403(
         base_url="http://localhost:8080",
     )
     try:
-        with pytest.raises(httpx.HTTPStatusError) as exc_info:
-            await client.validate_action(
-                action="execute_trade",
-                params={"amount": 100},
+        sdk = await client.sdk_client()
+        res = await preview_trade_with_drift_revalidation(
+            sdk,
+            "execute_trade",
+            {"amount": 100},
+            "governed-financial-advisor",
+            {"policy_version_id": "stale-hash"},
+        )
+        assert res.decision is GovernanceDecision.UNAVAILABLE
+        assert calls == [("POST", "/governance/validate-action")]
+        assert pins == ["stale-hash"]
+        with pytest.raises(CageGatewayError):
+            await sdk.validate_action(
+                "execute_trade",
+                {"amount": 100},
+                "governed-financial-advisor",
                 policy_version_id="stale-hash",
             )
-        assert exc_info.value.response.status_code == 403
-        assert not isinstance(exc_info.value, PermissionError)
+    finally:
+        await client.close()
+        GatewayClient._instance = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "attack", ["unsigned-with-proof-hash", "rogue-signed-envelope"]
+)
+async def test_gateway_client_does_not_replay_unsigned_or_rogue_signed_policy_drift_403(
+    attack: str,
+):
+    """Unsigned or rogue-signed 403s carrying proof_hash + drift text NEVER replay."""
+    import json
+
+    import httpx
+    from cage_client import GovernanceDecision
+
+    from src.governed_financial_advisor.graph.governance.tool_guard import (
+        preview_trade_with_drift_revalidation,
+    )
+    from src.governed_financial_advisor.infrastructure.gateway_client import (
+        GatewayClient,
+    )
+    from tests.fixtures.signed_gateway import SignedGatewayStub
+
+    trusted = SignedGatewayStub(kid="trusted-key")
+    rogue = SignedGatewayStub(kid="rogue-key")
+    calls: list[tuple[str, str]] = []
+    pins: list[str | None] = []
+
+    drift_payload = {
+        "schema_version": "2.0.0",
+        "verdict": "DENIED",
+        "violations": [
+            "Substrate Policy Drift Detected. Session pinned to version signature 'stale'"
+        ],
+        "proof_hash": "sha256:forged-proof-hash",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/governance/.well-known/jwks.json":
+            return httpx.Response(200, json=trusted.jwks)
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/governance/policy-version":
+            return httpx.Response(200, json={"active_hash": "attacker-pin"})
+        sent = json.loads(request.content)
+        pins.append(sent.get("policy_version_id"))
+        if attack == "unsigned-with-proof-hash":
+            return httpx.Response(status_code=403, json=drift_payload)
+        return httpx.Response(
+            status_code=403,
+            json=rogue.envelope(sent["action"], sent["params"], drift_payload),
+        )
+
+    GatewayClient._instance = None
+    client = GatewayClient()
+    client._http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="http://localhost:8080",
+    )
+    try:
+        sdk = await client.sdk_client()
+        res = await preview_trade_with_drift_revalidation(
+            sdk,
+            "execute_trade",
+            {"amount": 100},
+            "governed-financial-advisor",
+            {"policy_version_id": "stale-hash"},
+        )
+        assert res.decision is GovernanceDecision.UNAVAILABLE
         assert calls == [("POST", "/governance/validate-action")]
         assert pins == ["stale-hash"]
     finally:

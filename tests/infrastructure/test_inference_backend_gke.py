@@ -40,7 +40,19 @@ pytestmark = [pytest.mark.unit, pytest.mark.local]
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GKE = REPO_ROOT / "infra" / "targets" / "gcp-gke"
 CLUSTER_MODULE = REPO_ROOT / "infra" / "modules" / "gcp_gke_cluster"
-PROFILES = sorted(p.name for p in GKE.glob("*.tfvars"))
+
+
+# Committed profiles only. terraform.tfvars and *.auto.tfvars are operator-local
+# (gitignored), and Terraform loads them without being asked.
+def _committed_profiles(gke_dir: Path) -> list[str]:
+    return sorted(
+        p.name
+        for p in gke_dir.glob("*.tfvars")
+        if p.name != "terraform.tfvars" and not p.name.endswith(".auto.tfvars")
+    )
+
+
+PROFILES = _committed_profiles(GKE)
 VERIFIED_L4_G2_ZONES: dict[str, list[str]] = {
     "us-central1": ["us-central1-a", "us-central1-b", "us-central1-c"],
     "europe-west1": ["europe-west1-b", "europe-west1-c"],
@@ -98,6 +110,19 @@ def test_enable_vllm_is_kept_only_to_fail_with_a_migration_message() -> None:
     for tf in sorted(GKE.glob("*.tf")):
         text = _read(tf).replace(block, "")
         assert "var.enable_vllm" not in text, f"{tf.name} still reads enable_vllm"
+
+
+def test_committed_profiles_excludes_operator_local_tfvars(tmp_path: Path) -> None:
+    for name in (
+        "staging.tfvars",
+        "prod.tfvars",
+        "terraform.tfvars",
+        "terraform.auto.tfvars",
+        "local.auto.tfvars",
+    ):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    assert _committed_profiles(tmp_path) == ["prod.tfvars", "staging.tfvars"]
+    assert "terraform.auto.tfvars" not in PROFILES
 
 
 @pytest.mark.parametrize("profile", PROFILES)
@@ -323,7 +348,11 @@ def _rego(manifest: str) -> tuple[list[str], str]:
     spec = yaml.safe_load(
         doc["component-definition"]["back-matter"]["resources"][0]["description"]
     )
-    names = [r["name"] for r in spec["domain"]["kubernetes-spec"]["resources"]]
+    domain = spec["domain"]
+    if domain["type"] == "api":
+        names = [r["name"] for r in domain["api-spec"]["requests"]]
+    else:
+        names = [r["name"] for r in domain["kubernetes-spec"]["resources"]]
     return names, spec["provider"]["opa-spec"]["rego"]
 
 
@@ -334,6 +363,21 @@ def _set(rego: str, name: str) -> set[str]:
 
 
 def test_cm6_no_longer_requires_the_nemo_configmap() -> None:
+    doc = yaml.safe_load(
+        _read(REPO_ROOT / "compliance" / "lula" / "lula-validation-cm6.yaml")
+    )
+    spec = yaml.safe_load(
+        doc["component-definition"]["back-matter"]["resources"][0]["description"]
+    )
     names, rego = _rego("lula-validation-cm6.yaml")
-    assert names == ["governance-thresholds-config"]
+    assert spec["domain"]["type"] == "api"
+    assert spec["domain"]["api-spec"]["requests"] == [
+        {
+            "name": "cm6_thresholds_posture",
+            "url": "http://compliance-bridge.governance-stack.svc.cluster.local/v1/compliance/cm6",
+            "method": "GET",
+        }
+    ]
+    assert names == ["cm6_thresholds_posture"]
     assert "nemo-guardrails-config" not in rego
+    assert "governance-thresholds-config" not in rego

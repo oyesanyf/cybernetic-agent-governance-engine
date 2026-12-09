@@ -1,6 +1,6 @@
 # PII Scrubbing Policy — CAGE Compliance Bridge
 
-**Document:** AI600-002 / NIST AI 600-1 §2.2 / GDPR Art. 25 Data Minimisation
+**Document:** AI600-002 / NIST AI 600-1 §2.4 / GDPR Art. 25 Data Protection by Design and by Default
 **Date:** 2026-06-23
 **Status:** Active
 **POAM:** AI600-002
@@ -11,7 +11,7 @@
 
 This policy documents the Personally Identifiable Information (PII) scrubbing approach for Langfuse audit traces in the CAGE compliance bridge. It satisfies:
 
-- **NIST AI 600-1 §2.2** — Data Privacy controls
+- **NIST AI 600-1 §2.4** — Data Privacy controls
 - **GDPR Art. 25** — Data protection by design and by default (EU_ECB deployments)
 - **MAS Notice 655 §9** — Customer data protection (APAC_MAS deployments)
 - **ISO 42001 §A.6** — Data lineage and PII leak mitigation
@@ -103,7 +103,7 @@ The following Langfuse SDK fields are scrubbed before span emission:
 
 ## Carlini Extraction Probes (Red Team Activity)
 
-Carlini et al. (2021) extraction attacks attempt to recover training data from model weights by probing the model with crafted inputs. Detection and mitigation of Carlini probes is a **manual red team activity** tracked separately, not a real-time code control. The CAGE red team dataset extension plan (`docs/RED_TEAM_DATASET_EXTENSION.md`) includes Carlini extraction probe test cases.
+Carlini et al. (2021) extraction attacks attempt to recover training data from model weights by probing the model with crafted inputs. Detection and mitigation of Carlini probes is a **manual red team activity** tracked separately, not a real-time code control; the existing automated harness lives in [`tests/red_team/`](../../../tests/red_team/adversarial_red_team.py) (Carlini extraction probes remain planned, with no standalone `RED_TEAM_DATASET_EXTENSION` plan document in-repo).
 
 ---
 
@@ -114,12 +114,12 @@ PII sanitization events are logged to the compliance Langfuse project with:
 - `pii_sanitizer.fields_sanitized` — list of fields scrubbed in this span
 - `iso_control` — `A.6` (Data Lineage)
 
-These log entries constitute evidence for ISO 42001 §A.6 and AI 600-1 §2.2 compliance.
+These log entries constitute evidence for ISO 42001 §A.6 and AI 600-1 §2.4 compliance.
 
 ---
 
 ## Related Documents
 
 - `src/gateway/governance/pii_sanitizer.py` — PIISanitizer implementation
-- `compliance/universal/AI_FAIRNESS_ASSESSMENT.md` — Bias assessment (ECOA/Reg B)
-- `compliance/us_fed/POAM_US_FED.md` — AI600-002 POAM item
+- `docs/compliance/universal/AI_FAIRNESS_ASSESSMENT.md` — Bias assessment (ECOA/Reg B)
+- `docs/compliance/us_fed/POAM_US_FED.md` — AI600-002 POAM item

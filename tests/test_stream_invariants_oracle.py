@@ -31,7 +31,9 @@ Verifies:
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
+import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -42,6 +44,9 @@ import fakeredis
 import fakeredis.aioredis
 import pytest
 import pytest_asyncio
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import utils as asym_utils
 
 import src.gateway.governance.routing_seal as rs
 from proof.stream_invariants import (
@@ -62,11 +67,22 @@ from src.gateway.governance.contracts import (
 from src.gateway.governance.evidence import stream as es_module
 from src.gateway.governance.evidence.stream import EvidenceStreamSink
 from src.gateway.governance.execution_actuator import dispatch_actuation
+from src.gateway.governance.execution_idempotency import (
+    SHARED_CALLER,
+    ExecutionLedger,
+    actuation_attempt_scope,
+)
 from src.gateway.governance.governor.assembly import kernel_stages
 from src.gateway.governance.governor.errors import GovernanceError
 from src.gateway.governance.governor.metrics import governor_metrics
 from src.gateway.governance.jcs_canonicalizer import jcs_canonicalize_plan
+from src.gateway.governance.kms_signer import BaseKMSProvider, KMSGovernanceSigner
 from src.gateway.governance.narrower import NarrowerRegistry
+from src.gateway.governance.reconciliation import trust as recon_trust
+from src.gateway.governance.reconciliation.daemon import (
+    GroundTruthReconciler,
+    ReconciliationResult,
+)
 from src.gateway.governance.safety import cbf_engine as cbf_module
 from src.gateway.governance.safety.cbf_engine import ControlBarrierFunction
 from src.gateway.governance.schemas.thresholds import (
@@ -276,6 +292,62 @@ def _build_synthetic_chain(
     return out
 
 
+class _OracleECDSAP256Provider(BaseKMSProvider):
+    """Hermetic ECDSA P-256 KMS provider for reconciler snapshot signatures."""
+
+    def __init__(self, key_id: str) -> None:
+        self._key_id = key_id
+        self._private_key = ec.generate_private_key(ec.SECP256R1())
+        self._public_pem = self._private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+
+    @property
+    def provider_name(self) -> str:
+        return "GCP_KMS_ECDSA_P256"
+
+    @property
+    def key_id(self) -> str:
+        return self._key_id
+
+    @property
+    def is_software_fallback(self) -> bool:
+        return False
+
+    def sign_digest(self, digest: bytes) -> bytes:
+        return self._private_key.sign(
+            digest, ec.ECDSA(asym_utils.Prehashed(hashes.SHA256()))
+        )
+
+    def sign_raw(self, message: bytes) -> bytes:
+        return self._private_key.sign(message, ec.ECDSA(hashes.SHA256()))
+
+    def get_public_key_pem(self) -> bytes:
+        return self._public_pem
+
+    def get_public_keys_pem(self) -> dict[str, bytes]:
+        return {self._key_id: self._public_pem}
+
+
+class _OracleCashProvider:
+    """Deterministic cash balance source for oracle E2E reconciler cycles."""
+
+    invariant_id = "finance.cash_balance"
+
+    def __init__(self, balance: float) -> None:
+        self._balance = float(balance)
+
+    def fetch_balance(self, account_id: str) -> ReconciliationResult:
+        return ReconciliationResult(
+            source="simulated:ground_truth",
+            state_scalar=self._balance,
+            verified_at=time.time(),
+            invariant_id=self.invariant_id,
+            source_verified=True,
+        )
+
+
 @pytest_asyncio.fixture
 async def live_stream(
     monkeypatch: pytest.MonkeyPatch,
@@ -298,6 +370,9 @@ async def live_stream(
     raw_bytes_redis = fakeredis.aioredis.FakeRedis(
         server=server, decode_responses=False
     )
+    sync_verified_redis = fakeredis.FakeRedis(server=server, decode_responses=True)
+    sync_verified_redis.set("safety:fence_epoch", "1")
+    sync_verified_redis.set("safety:fence_epoch_hwm", "1")
     wrapped_redis = _FakeRedisWrapper(stream_redis)
 
     sink = EvidenceStreamSink(
@@ -322,13 +397,18 @@ async def live_stream(
     )
     monkeypatch.setattr(cbf_module, "redis_client", wrapped_redis)
     monkeypatch.setattr(cbf_module, "_get_raw_redis", _raw_cbf)
+    monkeypatch.setattr(cbf_module, "sync_redis_client", sync_verified_redis)
 
-    yield SimpleNamespace(
-        sink=sink,
-        stream_redis=stream_redis,
-        wrapped_redis=wrapped_redis,
-    )
-    await sink.stop()
+    try:
+        yield SimpleNamespace(
+            sink=sink,
+            stream_redis=stream_redis,
+            wrapped_redis=wrapped_redis,
+            sync_verified_redis=sync_verified_redis,
+        )
+    finally:
+        recon_trust.reset_reconciler_trust()
+        await sink.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -431,6 +511,7 @@ async def test_thresholds_loaded_and_policy_version_agree(
 async def test_end_to_end_stream_conforms_across_all_five_invariants(
     live_stream: SimpleNamespace,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     metrics = governor_metrics()
     refusals_before = sum(
@@ -455,19 +536,48 @@ async def test_end_to_end_stream_conforms_across_all_five_invariants(
     # 0. Startup threshold baseline
     await publish_thresholds_loaded(live_stream.sink)
 
-    # Set up real CBF engine + governor with full kernel stages + soft-cap narrower + CBF barrier
+    # Set up real CBF engine + governor with strict verified reconciler snapshot + soft-cap narrower + CBF barrier
     from unittest.mock import AsyncMock
+
+    reconciler_kid = (
+        "projects/<PROJECT_ID>/locations/us-central1/keyRings/cage-ring/"
+        "cryptoKeys/oracle-reconciler/cryptoKeyVersions/1"
+    )
+    reconciler_provider = _OracleECDSAP256Provider(reconciler_kid)
+    reconciler_signer = KMSGovernanceSigner(
+        provider=reconciler_provider,
+        key_version_name=reconciler_kid,
+        public_key_pem=reconciler_provider.get_public_key_pem(),
+    )
+    monkeypatch.setenv("CAGE_CBF_STRICT_MODE", "true")
+    monkeypatch.setenv(recon_trust.RECONCILER_KMS_KEY_ENV, reconciler_kid)
+    recon_trust.reset_reconciler_trust()
+    monkeypatch.setattr(
+        recon_trust, "_build_reconciler_provider", lambda: reconciler_provider
+    )
+
+    cash_provider = _OracleCashProvider(100_000.0)
+    reconciler_worker = GroundTruthReconciler(
+        provider=cash_provider,
+        redis_client=live_stream.sync_verified_redis,
+        account_id="oracle-e2e-acct",
+        signer=reconciler_signer,
+        discrepancy_ratio=1.0,
+    )
+    initial_snap = await asyncio.to_thread(
+        reconciler_worker.reconcile, "finance.cash_balance"
+    )
+    assert initial_snap.is_valid, initial_snap.error
+    assert initial_snap.kms_key_id == reconciler_kid
 
     def cost_fn(action: str, params: dict[str, Any]) -> float:
         return float(params.get("amount", 0.0)) if action == _ACTION else 0.0
 
     cbf = ControlBarrierFunction(
-        invariant=CashBarrier(gamma=0.5, requires_external_ground_truth=False),
+        invariant=CashBarrier(gamma=0.5),
         cost_resolver=cost_fn,
-        skip_epoch_seed=True,
     )
     await cbf.setup()
-    await live_stream.stream_redis.set(cbf.redis_key, "100000.0")
     cbf._sync_to_replicas = AsyncMock(return_value=(True, 1))  # type: ignore[method-assign]
 
     cbf_tier = CBFTierPlugin(cbf, cost_resolver=cost_fn)
@@ -488,40 +598,54 @@ async def test_end_to_end_stream_conforms_across_all_five_invariants(
         classifier=classifier,
     )
 
+    oracle_ledger = ExecutionLedger(live_stream.stream_redis)
+
     # 1. ALLOW flow: govern -> verify_and_consume_seal -> dispatch_actuation (ACCEPTED) -> settle(True)
     allow_params = {"symbol": "AAPL", "amount": 500.0, "confidence": 0.95}
-    allow_seal = await governor.govern(_ACTION, allow_params)
-    assert await rs.verify_and_consume_seal(allow_seal, _ACTION, allow_params) is True
-    allow_rcpt = await dispatch_actuation(
-        _TestActuator(accept=True), _make_clearance(allow_seal, allow_params)
-    )
+    allow = await governor.govern(_ACTION, allow_params)
+    allow_seal = allow.seal
+    assert allow.params == allow_params  # nothing server-bound for this action
+    assert await rs.verify_and_consume_seal(allow_seal, _ACTION, allow.params) is True
+    allow_clr = _make_clearance(allow_seal, allow.params)
+    with actuation_attempt_scope():
+        await oracle_ledger.claim(_ACTION, SHARED_CALLER, allow_clr.thread_id)
+        allow_rcpt = await dispatch_actuation(_TestActuator(accept=True), allow_clr)
     assert allow_rcpt.accepted is True
     assert await governor.settle(allow_seal, executed=True) == []
 
     # 2. NARROW flow: amount=2500 > soft_cap=1000 -> clamped to 1000 -> full rerun -> seal -> consume -> actuate -> settle(True)
     narrow_input = {"symbol": "MSFT", "amount": 2_500.0, "confidence": 0.95}
     clamped_params = {"symbol": "MSFT", "amount": 1_000.0, "confidence": 0.95}
-    narrow_seal = await governor.govern(_ACTION, narrow_input)
+    narrowed = await governor.govern(_ACTION, narrow_input)
+    narrow_seal = narrowed.seal
+    # The sealed action names the clamped params the re-run evaluated.
+    assert narrowed.params == clamped_params
     assert (
         await rs.verify_and_consume_seal(narrow_seal, _ACTION, clamped_params) is True
     )
-    narrow_rcpt = await dispatch_actuation(
-        _TestActuator(accept=True), _make_clearance(narrow_seal, clamped_params)
-    )
+    narrow_clr = _make_clearance(narrow_seal, clamped_params)
+    with actuation_attempt_scope():
+        await oracle_ledger.claim(_ACTION, SHARED_CALLER, narrow_clr.thread_id)
+        narrow_rcpt = await dispatch_actuation(_TestActuator(accept=True), narrow_clr)
     assert narrow_rcpt.accepted is True
     assert await governor.settle(narrow_seal, executed=True) == []
 
     # 3. Rollback flow: govern -> consume -> actuator REJECTED -> settle(False) restores exact cost + idempotent NOOP rollback
     reject_params = {"symbol": "NVDA", "amount": 800.0, "confidence": 0.95}
     balance_before_reject = float(await live_stream.stream_redis.get(cbf.redis_key))
-    reject_seal = await governor.govern(_ACTION, reject_params)
+    rejected = await governor.govern(_ACTION, reject_params)
+    reject_seal = rejected.seal
+    assert rejected.params == reject_params
     assert float(await live_stream.stream_redis.get(cbf.redis_key)) == pytest.approx(
         balance_before_reject - 800.0
     )
-    assert await rs.verify_and_consume_seal(reject_seal, _ACTION, reject_params) is True
-    reject_rcpt = await dispatch_actuation(
-        _TestActuator(accept=False), _make_clearance(reject_seal, reject_params)
+    assert (
+        await rs.verify_and_consume_seal(reject_seal, _ACTION, rejected.params) is True
     )
+    reject_clr = _make_clearance(reject_seal, rejected.params)
+    with actuation_attempt_scope():
+        await oracle_ledger.claim(_ACTION, SHARED_CALLER, reject_clr.thread_id)
+        reject_rcpt = await dispatch_actuation(_TestActuator(accept=False), reject_clr)
     assert reject_rcpt.accepted is False
     assert await governor.settle(reject_seal, executed=False) == []
     assert float(await live_stream.stream_redis.get(cbf.redis_key)) == pytest.approx(
@@ -543,8 +667,16 @@ async def test_end_to_end_stream_conforms_across_all_five_invariants(
     # 4. Denials (governor CBF HARD breach via enforce_governance + middleware/tool record_refusal)
     observed_client_proof_hashes: list[str] = []
     breach_params = {"symbol": "TSLA", "amount": 950.0, "confidence": 0.95}
-    # Lower cash right to threshold_value + 100 so 950 breaches safe set (HARD)
-    await live_stream.stream_redis.set(cbf.redis_key, str(cbf.threshold_value + 100.0))
+    # Lower reconciled ground-truth cash so verified current_cash == threshold_value + 100 and 950 breaches safe set (HARD).
+    outstanding_raw = await live_stream.stream_redis.get(
+        cbf._debit_ledger.DEBITS_TOTAL_KEY
+    )
+    outstanding_debits = float(outstanding_raw) if outstanding_raw is not None else 0.0
+    cash_provider._balance = cbf.threshold_value + 100.0 + outstanding_debits
+    breach_snap = await asyncio.to_thread(
+        reconciler_worker.reconcile, "finance.cash_balance"
+    )
+    assert breach_snap.is_valid, breach_snap.error
     with pytest.raises(gm.GovernanceBlockedError) as blocked_exc:
         await gm.enforce_governance(governor, _ACTION, breach_params)
     assert len(blocked_exc.value.proof_hash) == 64
@@ -673,12 +805,14 @@ async def test_mcp_execute_tool_attaches_proof_hash_on_refusal(
                 "amount": 100.0,
                 "currency": "USD",
                 "side": "INVALID_SIDE",
-                "transaction_id": "tx-invalid-side",
+                "idempotency_key": "tx-invalid-side",
             },
         ),
         req,
     )
-    assert body["status"] == "SUCCESS"
+    # Nothing executed: the typed outcome says REFUSED (POAM-2026-245).
+    assert body["status"] == "ERROR"
+    assert body["outcome"]["status"] == "REFUSED"
     assert "BLOCKED" in str(body.get("output", ""))
     assert len(body.get("proof_hash", "")) == 64
 

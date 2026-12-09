@@ -33,7 +33,7 @@ All GCP IAM service accounts for CAGE are managed via Terraform (`infra/targets/
 | `cage-compliance-bridge-sa` | `roles/storage.objectCreator`, `roles/storage.objectViewer` | Compliance bridge: writes OSCAL artifacts to GCS |
 | `cage-lula-sa` | `roles/container.viewer` | Lula: read-only cluster inspection for validation manifests |
 | `cage-vllm-sa` | `roles/storage.objectViewer` | vLLM: reads model weights from GCS |
-| `cage-agentsight` (`iam.tf`) | `roles/logging.logWriter`, `roles/monitoring.metricWriter` | **Unused at HEAD (`POAM-2026-169` Instance 16, `POAM-2026-193`):** provisioned in `infra/targets/gcp-gke/iam.tf` with no `roles/iam.workloadIdentityUser` binding and no in-state workload consumer (AgentSight eBPF telemetry is not in force; `POAM-021` reopened) |
+| `cage-agentsight` (`896f7594:infra/targets/gcp-gke/iam.tf`) | `roles/logging.logWriter`, `roles/monitoring.metricWriter` | **Retired (`POAM-2026-193`):** service account, IAM bindings, and WORM bucket `objectViewer` binding removed from `infra/targets/gcp-gke/iam.tf` alongside AgentSight retirement |
 
 ### 2.3 Deactivation
 
@@ -97,12 +97,12 @@ No CAGE workload has ClusterAdmin or cluster-scoped write permissions. Lula has 
 
 ## 4. Application Service Account Lifecycle
 
-The compliance bridge and gateway use Langfuse API keys stored in the `advisor-secrets` Kubernetes Secret. API key lifecycle:
+The compliance bridge and gateway use isolated per-workload secrets (`gateway-secrets` and `compliance-bridge-secrets` in `infra/modules/`), separate from `advisor-secrets` (`F-84`). API key lifecycle:
 
 | Event | Process |
 |---|---|
-| **Creation** | Langfuse API key generated in cage-compliance Langfuse project; stored in GCP Secret Manager; mounted as K8s Secret |
-| **Rotation** | Rotate in Langfuse UI → update GCP Secret Manager → rolling restart of compliance bridge pod |
+| **Creation** | Langfuse API key generated in isolated `cage-compliance` / telemetry projects; stored in GCP Secret Manager; mounted into `compliance-bridge` / `gateway` |
+| **Rotation** | Rotate in Langfuse UI → update GCP Secret Manager → rolling restart of owning pod |
 | **Deactivation** | Revoke in Langfuse UI → remove from GCP Secret Manager → verify `/health` endpoint reports `langfuse_compliance_configured: false` |
 
 ---
@@ -120,4 +120,4 @@ The compliance bridge and gateway use Langfuse API keys stored in the `advisor-s
 ## Related Documents
 
 - `infra/targets/gcp-gke/iam.tf` — Terraform IAM resource definitions
-- `compliance/us_fed/POAM_US_FED.md` — POAM-001 tracking item
+- `docs/compliance/us_fed/POAM_US_FED.md` — POAM-001 tracking item

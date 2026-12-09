@@ -105,7 +105,7 @@ tracer = trace.get_tracer(__name__)
 logger = logging.getLogger(__name__)
 
 # The routing seal enforces the authorized action space declared in the
-# agentic scope statement (SR 26-2 §3.1, AI 600-1 §2.5).  Any action that
+# agentic scope statement (SR 26-2 §3.1, AI 600-1 §2.7).  Any action that
 # passes seal verification is implicitly attested to be within the scope
 # defined by this control.
 _SCOPE_CONTROL = GovernanceControl.AGENTIC_SCOPE_STATEMENT
@@ -984,7 +984,9 @@ def verify_seal(
                 raise SymbolicGovernorViolation("malformed expiry timestamp", action)
 
             now = int(time.time())
-            if now > expire_ts:
+            # Match the JWT branch above (PyJWT verify_exp rejects exp <= now):
+            # the seal is not accepted on or after its expiry second.
+            if now >= expire_ts:
                 logger.warning(
                     "⛔ [SEAL_VERIFICATION_FAILED] event=routing_seal_verification_failed action=%s reason=%s",
                     action,

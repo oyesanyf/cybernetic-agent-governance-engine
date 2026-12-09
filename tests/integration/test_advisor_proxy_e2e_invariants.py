@@ -16,14 +16,14 @@
 
 Exercises the complete governed runtime graph over ASGI + real OPA UDS sidecar:
   Real ``governed_financial_advisor`` (``ExecutionPlan``, ``parse_execution_plan``,
-  ``GatewayClient``, ``tools_router``) -> Gateway ``POST /v1/chat/completions``
+  ``GatewayClient``) -> Gateway ``POST /v1/chat/completions``
   (``TokenQuotaProxy`` ``TQP-007``, Stage 1 ``A.5.2``, output PII scrub ``A.9.2``) ->
   ``cage-inference-stub`` -> Gateway ``POST /governance/policy-precheck`` &
   ``POST /governance/validate-action`` -> Real OPA engine over Unix domain socket
   evaluating ``src/cage_finance/opa/trade_governance.rego`` -> Compliance Bridge
   ``POST /v1/defer/{defer_id}/escalate`` (Wave 2.2 ``OidcVerifier`` out-of-band
   JWKS + W3C WebAuthn ``client_data_json`` & ``challenge_binding`` dual human
-  quorum) -> Advisor ``POST /tools/execute`` -> Gateway ``POST /tools/execute``
+  quorum) -> ``GatewayClient.execute_tool`` -> Gateway ``POST /tools/execute``
   (``execute_trade_action``, ES256 seal mint/verify/burn, ``ControlBarrierFunction``,
   ``FiscalLimitGuard``, ``BrokerActuator``, settlement) -> ``EvidenceCustodian``
   WORM custody -> ``cage_conformance`` (``substrate-v1``, ``stream-v1``, ``trace-v1``,
@@ -70,7 +70,9 @@ from starlette.routing import Mount, Route
 
 import src.gateway.governance.routing_seal as rs
 from config.settings import Config
+from src.cage_finance.actuators.broker_actuator import BrokerActuator
 from src.cage_finance.invariants import CashBarrier, finance_cost_resolver
+from src.cage_finance.models.trade_order import TradeOrder
 from src.cage_finance.narrowers import AmountNarrower
 from src.cage_finance.safety.fiscal_limit_guard import FiscalLimitGuard
 from src.cage_finance.simulated_feeds import (
@@ -111,6 +113,7 @@ from src.gateway.governance.evidence.cold_store import (
     ColdStoreReceipt,
 )
 from src.gateway.governance.evidence.stream import EvidenceStreamSink
+from src.gateway.governance.execution_actuator import ActuatorRegistry
 from src.gateway.governance.execution_idempotency import ExecutionLedger
 from src.gateway.governance.governance_envelope import (
     GovernanceEnvelopeBuilder,
@@ -119,6 +122,12 @@ from src.gateway.governance.governance_envelope import (
 from src.gateway.governance.jcs_canonicalizer import jcs_canonicalize_plan
 from src.gateway.governance.kms_signer import BaseKMSProvider, KMSGovernanceSigner
 from src.gateway.governance.narrower import NarrowerRegistry
+from src.gateway.governance.reconciliation import daemon as recon_mod
+from src.gateway.governance.reconciliation import trust as recon_trust
+from src.gateway.governance.reconciliation.daemon import (
+    GroundTruthReconciler,
+    ReconciliationResult,
+)
 from src.gateway.governance.safety import cbf_engine as cbf_mod
 from src.gateway.governance.safety.cbf_engine import ControlBarrierFunction
 from src.gateway.governance.schemas.thresholds import (
@@ -133,6 +142,7 @@ from src.gateway.governance.seams.actuation import (
 )
 from src.gateway.governance.stpa_validator import STPAValidator
 from src.gateway.governance.token_quota_proxy import TokenQuotaProxy
+from src.gateway.infrastructure.privacy import scrub_pii
 from src.gateway.server import governance_middleware as gm
 from src.gateway.server import inference_proxy, mcp_tool_server
 from src.gateway.server.governance_middleware import governance_app
@@ -147,7 +157,6 @@ from src.governed_financial_advisor.agents.execution_analyst.agent import (
     parse_execution_plan,
 )
 from src.governed_financial_advisor.infrastructure.gateway_client import GatewayClient
-from src.governed_financial_advisor.tools import api as advisor_tools_api
 from src.integrations.actuator_01.constants import RECEIPT_SIGNATURE_DOMAIN_TAG
 from src.integrations.actuator_01.receipt_verifier import verify_partner_receipt
 from src.integrations.inference_stub.server import create_stub_app
@@ -177,7 +186,7 @@ if str(_PACKAGE_SRC) not in sys.path:
 from cage_conformance import STREAM_RULES, TRACE_RULES, HttpResponse  # noqa: E402
 from cage_conformance import cli as conformance_cli  # noqa: E402
 
-pytestmark = [pytest.mark.unit, pytest.mark.local]
+pytestmark = [pytest.mark.local]
 
 ADVISOR_L5D_ID = (
     "cage-advisor-sa.governance-stack.serviceaccount.identity.linkerd.cluster.local"
@@ -187,18 +196,16 @@ GATEWAY_POD_IP = "10.24.1.7"
 GATEWAY_BASE_URL = f"http://{GATEWAY_POD_IP}:8080"
 BRIDGE_POD_IP = "10.24.1.8"
 BRIDGE_BASE_URL = f"http://{BRIDGE_POD_IP}:3001"
-ADVISOR_POD_IP = "10.24.1.9"
-ADVISOR_BASE_URL = f"http://{ADVISOR_POD_IP}:8000"
 
-OPA_IMAGE = (
-    "openpolicyagent/opa:0.70.0-static"
-    "@sha256:5679cbbedd1908063b7a68e8af28e662dce4ae3e069b4b5459531b141c6b6ff0"
-)
 REGO_POLICY_PATH = _REPO_ROOT / "src" / "cage_finance" / "opa" / "trade_governance.rego"
 
 SEAL_KID = (
     "projects/<PROJECT_ID>/locations/us-central1/keyRings/cage-ring/"
     "cryptoKeys/gateway-seal/cryptoKeyVersions/1"
+)
+RECONCILER_KID = (
+    "projects/<PROJECT_ID>/locations/us-central1/keyRings/cage-ring/"
+    "cryptoKeys/reconciler-snapshot/cryptoKeyVersions/1"
 )
 BATCH_KID = (
     "projects/<PROJECT_ID>/locations/us-central1/keyRings/cage-ring/"
@@ -242,7 +249,7 @@ ADVISOR_TOOLS: list[dict[str, Any]] = [
                     "amount": {"type": "number"},
                     "currency": {"type": "string"},
                     "confidence": {"type": "number"},
-                    "transaction_id": {"type": "string"},
+                    "idempotency_key": {"type": "string"},
                     "side": {"type": "string"},
                     "deferred_id": {"type": "string"},
                 },
@@ -252,8 +259,16 @@ ADVISOR_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _make_webauthn_binding(defer_id: str, approver_sub: str) -> dict[str, str]:
-    """Construct W3C WebAuthn CollectedClientData bound to a SHA-256 challenge digest."""
+def _make_webauthn_binding(
+    defer_id: str,
+    approver_sub: str,
+    *,
+    cred_id: str | None = None,
+    priv_key: ec.EllipticCurvePrivateKey | None = None,
+    rp_id: str = "console.cage.example.org",
+    origin: str = "https://console.cage.example.org",
+) -> dict[str, str]:
+    """Construct W3C WebAuthn CollectedClientData (and ES256 signature when key provided)."""
     challenge_bytes = hashlib.sha256(
         f"cage-hitl-v1:{defer_id}:{approver_sub}".encode()
     ).digest()
@@ -263,20 +278,40 @@ def _make_webauthn_binding(defer_id: str, approver_sub: str) -> dict[str, str]:
     client_data = {
         "type": "webauthn.get",
         "challenge": challenge_b64,
-        "origin": "https://console.cage.example.org",
+        "origin": origin,
         "crossOrigin": False,
     }
+    client_data_bytes = json.dumps(client_data, separators=(",", ":")).encode("utf-8")
     client_data_b64 = (
-        base64.urlsafe_b64encode(
-            json.dumps(client_data, separators=(",", ":")).encode("utf-8")
-        )
-        .rstrip(b"=")
-        .decode("ascii")
+        base64.urlsafe_b64encode(client_data_bytes).rstrip(b"=").decode("ascii")
     )
-    return {
+    payload: dict[str, str] = {
         "client_data_json": client_data_b64,
         "challenge_binding": challenge_bytes.hex(),
     }
+    if cred_id is not None and priv_key is not None:
+        auth_data_bytes = (
+            hashlib.sha256(rp_id.encode("utf-8")).digest()
+            + b"\x05"
+            + (1).to_bytes(4, "big")
+        )
+        sig_bytes = priv_key.sign(
+            auth_data_bytes + hashlib.sha256(client_data_bytes).digest(),
+            ec.ECDSA(hashes.SHA256()),
+        )
+        payload["credential_id"] = cred_id
+        payload["authenticator_data"] = (
+            base64.urlsafe_b64encode(auth_data_bytes).rstrip(b"=").decode("ascii")
+        )
+        payload["signature"] = (
+            base64.urlsafe_b64encode(sig_bytes).rstrip(b"=").decode("ascii")
+        )
+    return payload
+
+
+def _resolve_opa_bin() -> str | None:
+    """Return the native ``opa`` binary path on ``PATH`` (never probes Docker)."""
+    return shutil.which("opa")
 
 
 @asynccontextmanager
@@ -289,73 +324,25 @@ async def _real_opa_uds_sidecar() -> AsyncIterator[str]:
     uds_url = f"http+unix://{urllib.parse.quote(str(sock_path), safe='')}"
 
     proc: subprocess.Popen[bytes] | None = None
-    container_name: str | None = None
-
-    opa_bin = shutil.which("opa")
-    if (
-        sys.platform == "darwin"
-        and os.environ.get("CAGE_ALLOW_MACOS_OPA", "").strip() != "1"
-    ):
-        opa_bin = None
-    docker_bin = shutil.which("docker")
-    if docker_bin is not None:
-        daemon_probe = subprocess.run(
-            [docker_bin, "info"],
-            check=False,
-            capture_output=True,
-            timeout=5,
+    opa_bin = _resolve_opa_bin()
+    if opa_bin is None:
+        pytest.fail(
+            "Native 'opa' binary must be installed on PATH to run real Rego policy (POAM-2026-263)"
         )
-        if daemon_probe.returncode != 0:
-            docker_bin = None
+
     try:
-        if opa_bin:
-            proc = subprocess.Popen(
-                [
-                    opa_bin,
-                    "run",
-                    "--server",
-                    "--addr",
-                    f"unix://{sock_path}",
-                    str(REGO_POLICY_PATH),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-        elif docker_bin:
-            container_name = f"cage-e2e-opa-{uuid.uuid4().hex[:10]}"
-            subprocess.run(
-                [
-                    docker_bin,
-                    "run",
-                    "--rm",
-                    "-d",
-                    "--name",
-                    container_name,
-                    "--user",
-                    f"{os.getuid()}:{os.getgid()}",
-                    "-v",
-                    f"{sock_dir}:/run/opa",
-                    "-v",
-                    f"{REGO_POLICY_PATH}:/policies/trade_governance.rego:ro",
-                    OPA_IMAGE,
-                    "run",
-                    "--server",
-                    "--addr",
-                    "unix:///run/opa/opa.sock",
-                    "/policies/trade_governance.rego",
-                ],
-                check=True,
-                capture_output=True,
-            )
-        elif sys.platform == "darwin":
-            pytest.skip(
-                "Local OPA UDS sidecar requires Linux/CI, a running Docker daemon, "
-                "or CAGE_ALLOW_MACOS_OPA=1 on macOS."
-            )
-        else:
-            pytest.fail(
-                f"Neither 'opa' binary nor 'docker' ({OPA_IMAGE}) available to run real Rego policy"
-            )
+        proc = subprocess.Popen(
+            [
+                opa_bin,
+                "run",
+                "--server",
+                "--addr",
+                f"unix://{sock_path}",
+                str(REGO_POLICY_PATH),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
 
         deadline = time.monotonic() + 15.0
         ready = False
@@ -376,16 +363,8 @@ async def _real_opa_uds_sidecar() -> AsyncIterator[str]:
 
         if not ready:
             stderr_msg = ""
-            if proc is not None and proc.poll() is not None and proc.stderr is not None:
+            if proc.poll() is not None and proc.stderr is not None:
                 stderr_msg = proc.stderr.read().decode("utf-8", errors="replace")
-            elif container_name and docker_bin:
-                logs = subprocess.run(
-                    [docker_bin, "logs", container_name],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                stderr_msg = logs.stdout + logs.stderr
             raise RuntimeError(
                 f"Real OPA UDS server did not become healthy at {sock_path}: {stderr_msg}"
             )
@@ -398,12 +377,6 @@ async def _real_opa_uds_sidecar() -> AsyncIterator[str]:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        if container_name and docker_bin:
-            subprocess.run(
-                [docker_bin, "rm", "-f", container_name],
-                check=False,
-                capture_output=True,
-            )
         shutil.rmtree(sock_dir, ignore_errors=True)
 
 
@@ -445,6 +418,27 @@ class _ECDSAP256KMSProvider(BaseKMSProvider):
 
     def get_public_key_pem(self) -> bytes:
         return self._public_pem
+
+    def get_public_keys_pem(self) -> dict[str, bytes]:
+        return {self._key_id: self._public_pem}
+
+
+class _VerifiedCashProvider:
+    """Deterministic ground-truth balance source for hermetic reconciler cycles."""
+
+    invariant_id = "finance.cash_balance"
+
+    def __init__(self, balance: float) -> None:
+        self._balance = float(balance)
+
+    def fetch_balance(self, account_id: str) -> ReconciliationResult:
+        return ReconciliationResult(
+            source="simulated:ground_truth",
+            state_scalar=self._balance,
+            verified_at=time.time(),
+            invariant_id=self.invariant_id,
+            source_verified=True,
+        )
 
 
 class _StaticEd25519KeyResolver(Ed25519KeyResolver):
@@ -568,8 +562,6 @@ class E2EHarness:
     gateway_asgi: Any
     gateway_http: httpx.AsyncClient
     bridge_http: httpx.AsyncClient
-    advisor_http: httpx.AsyncClient
-    advisor_api_key: str
     gateway_client: GatewayClient
     opa_client: OPAClient
     stub_app: Any
@@ -590,6 +582,7 @@ class E2EHarness:
     trust_anchors_path: Path
     recorded_executions: list[ExecutionClearance]
     signed_partner_receipts: list[tuple[str, dict[str, Any]]]
+    webauthn_keys: dict[str, tuple[str, ec.EllipticCurvePrivateKey]]
 
     def mint_oidc_jwt(
         self,
@@ -638,14 +631,24 @@ class E2EHarness:
             payload["extra_body"] = extra_body
         return await self.gateway_http.post("/v1/chat/completions", json=payload)
 
-    async def advisor_execute_tool(
-        self, tool_name: str, params: dict[str, Any]
-    ) -> httpx.Response:
-        """Invoke the real governed_financial_advisor ``POST /tools/execute`` router."""
-        return await self.advisor_http.post(
-            "/tools/execute",
-            json={"tool_name": tool_name, "params": params},
-            headers={"Authorization": f"Bearer {self.advisor_api_key}"},
+    async def advisor_execute_trade(self, params: Mapping[str, Any]) -> Any:
+        """Validate ``TradeOrder`` and invoke ``execute_trade_action`` via ``CageClient.execute_tool()``."""
+        deferred_id = params.get("deferred_id")
+        order_params = {k: v for k, v in params.items() if k != "deferred_id"}
+        order = TradeOrder(**order_params)
+        trade_payload: dict[str, Any] = {
+            "symbol": order.symbol,
+            "amount": order.amount,
+            "currency": order.currency,
+            "confidence": order.confidence,
+            "side": order.side or "buy",
+        }
+        sdk = await self.gateway_client.sdk_client()
+        return await sdk.execute_tool(
+            "execute_trade_action",
+            trade_payload,
+            idempotency_key=order.idempotency_key,
+            approval_token=str(deferred_id) if deferred_id else None,
         )
 
     async def validate_action(
@@ -664,6 +667,19 @@ class E2EHarness:
             json={"tool_name": tool_name, "params": params},
         )
 
+    def make_webauthn_assertion(
+        self, defer_id: str, approver_sub: str
+    ) -> dict[str, str]:
+        cred_pair = self.webauthn_keys.get(approver_sub)
+        if cred_pair is not None:
+            return _make_webauthn_binding(
+                defer_id,
+                approver_sub,
+                cred_id=cred_pair[0],
+                priv_key=cred_pair[1],
+            )
+        return _make_webauthn_binding(defer_id, approver_sub)
+
     async def escalate_oidc(
         self,
         defer_id: str,
@@ -675,7 +691,7 @@ class E2EHarness:
         body = (
             body_override
             if body_override is not None
-            else _make_webauthn_binding(defer_id, approver_sub)
+            else self.make_webauthn_assertion(defer_id, approver_sub)
         )
         return await self.bridge_http.post(
             f"/v1/defer/{defer_id}/escalate",
@@ -717,13 +733,12 @@ async def e2e_stack(
     monkeypatch.setenv("EVIDENCE_CHAIN_BLOCKING", "true")
     monkeypatch.setenv("CAGE_REDIS_WAIT_REPLICAS", "0")
     monkeypatch.setenv("CAGE_STRICT_REPLICATION", "false")
-    # Hermetic FakeRedis harness seeds cbf.redis_key directly without a reconciler daemon.
-    monkeypatch.setenv("CAGE_CBF_STRICT_MODE", "false")
     monkeypatch.setenv("CAGE_TRUSTED_CLIENT_IDENTITIES", ADVISOR_L5D_ID)
     monkeypatch.setenv("CAGE_RATE_LIMIT_PRINCIPAL_PER_MIN", "1000")
 
-    # KMS key separation: gateway seal key vs. compliance-bridge custody key.
+    # KMS key separation: gateway seal key vs. reconciler snapshot key vs. custody key.
     monkeypatch.setenv("KMS_GOVERNANCE_KEY", SEAL_KID)
+    monkeypatch.setenv(recon_trust.RECONCILER_KMS_KEY_ENV, RECONCILER_KID)
     monkeypatch.delenv("EVIDENCE_KMS_KEY", raising=False)
 
     seal_provider = _ECDSAP256KMSProvider(SEAL_KID)
@@ -734,6 +749,17 @@ async def e2e_stack(
     )
     monkeypatch.setattr(kms_mod, "_signer", seal_signer)
     monkeypatch.setattr(kms_mod, "get_governance_signer", lambda: seal_signer)
+
+    reconciler_provider = _ECDSAP256KMSProvider(RECONCILER_KID)
+    reconciler_signer = KMSGovernanceSigner(
+        provider=reconciler_provider,
+        key_version_name=RECONCILER_KID,
+        public_key_pem=reconciler_provider.get_public_key_pem(),
+    )
+    recon_trust.reset_reconciler_trust()
+    monkeypatch.setattr(
+        recon_trust, "_build_reconciler_provider", lambda: reconciler_provider
+    )
 
     # Out-of-band gateway JWKS: the seal key under its RFC 7638 thumbprint kid,
     # which both routing seals and GovernanceEnvelope signatures carry.
@@ -772,6 +798,37 @@ async def e2e_stack(
         json.dumps({"keys": [oidc_pub_jwk]}, indent=2), encoding="utf-8"
     )
 
+    webauthn_keys: dict[str, tuple[str, ec.EllipticCurvePrivateKey]] = {}
+    webauthn_cred_entries: list[dict[str, str]] = []
+    for idx, sub in enumerate((ALICE_SUB, BOB_SUB)):
+        w_priv = ec.generate_private_key(ec.SECP256R1())
+        w_pub_pem = (
+            w_priv.public_key()
+            .public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            .decode("utf-8")
+        )
+        w_cred_id = (
+            base64.urlsafe_b64encode(f"e2e-webauthn-cred-{idx}".encode("ascii"))
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        webauthn_keys[sub] = (w_cred_id, w_priv)
+        webauthn_cred_entries.append(
+            {
+                "credential_id": w_cred_id,
+                "operator_urn": sub,
+                "alg": "ES256",
+                "public_key_pem": w_pub_pem,
+            }
+        )
+    webauthn_creds_path = tmp_path / "webauthn_credentials.json"
+    webauthn_creds_path.write_text(
+        json.dumps({"credentials": webauthn_cred_entries}, indent=2), encoding="utf-8"
+    )
+
     monkeypatch.setenv("CAGE_INTERNAL_TOKEN", internal_token)
     monkeypatch.setenv("CAGE_OPERATOR_IDENTITY_ALLOW_OIDC", "true")
     monkeypatch.setenv("CAGE_OPERATOR_IDENTITY_ALLOW_DEV_SYNTHETIC", "false")
@@ -781,6 +838,12 @@ async def e2e_stack(
     monkeypatch.delenv("CAGE_OPERATOR_JWKS_JSON", raising=False)
     monkeypatch.delenv("CAGE_OPERATOR_JWKS_URI", raising=False)
     monkeypatch.setenv("CAGE_TRUSTED_OPERATOR_IDENTITIES", f"{ALICE_SUB},{BOB_SUB}")
+    monkeypatch.setenv("CAGE_WEBAUTHN_RP_ID", "console.cage.example.org")
+    monkeypatch.setenv(
+        "CAGE_WEBAUTHN_ALLOWED_ORIGINS", "https://console.cage.example.org"
+    )
+    monkeypatch.setenv("CAGE_WEBAUTHN_CREDENTIALS_FILE", str(webauthn_creds_path))
+    monkeypatch.delenv("CAGE_WEBAUTHN_CREDENTIALS_JSON", raising=False)
     monkeypatch.setattr(bridge_auth, "_CAGE_ENV", "staging")
     reset_oidc_verifier()
 
@@ -797,7 +860,9 @@ async def e2e_stack(
     defer_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     fiscal_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     quota_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    sync_verified_redis = fakeredis.FakeRedis(decode_responses=True)
+    sync_verified_redis = fakeredis.FakeRedis(server=server, decode_responses=True)
+    sync_verified_redis.set("safety:fence_epoch", "1")
+    sync_verified_redis.set("safety:fence_epoch_hwm", "1")
 
     redis_shim = _AsyncRedisClientShim(stream_redis)
 
@@ -857,6 +922,8 @@ async def e2e_stack(
     monkeypatch.setattr(
         inference_proxy.inference_app.state, "redis", stream_redis, raising=False
     )
+    monkeypatch.setattr(governance_app.state, "redis", stream_redis, raising=False)
+    monkeypatch.setattr(mcp_tool_server.app.state, "redis", stream_redis, raising=False)
     await publish_thresholds_loaded(sink)
 
     # Real TokenQuotaProxy backed by fakeredis; generous initial budget for E2E turns.
@@ -877,15 +944,25 @@ async def e2e_stack(
         opa_client = OPAClient(package="trade.governance")
         await opa_client.verify_domain_policy("trade.governance", ("allow",))
 
+        reconciler_worker = GroundTruthReconciler(
+            provider=_VerifiedCashProvider(OPENING_CASH_USD),
+            redis_client=sync_verified_redis,
+            account_id="advisor-e2e-desk",
+            signer=reconciler_signer,
+        )
+        initial_snap = await asyncio.to_thread(
+            reconciler_worker.reconcile, "finance.cash_balance"
+        )
+        assert initial_snap.is_valid, initial_snap.error
+        assert initial_snap.kms_key_id == RECONCILER_KID
+
         cbf = ControlBarrierFunction(
-            invariant=CashBarrier(gamma=0.5, requires_external_ground_truth=False),
+            invariant=CashBarrier(gamma=0.5),
             cost_resolver=finance_cost_resolver,
-            skip_epoch_seed=True,
         )
         await cbf.setup()
         cbf.threshold_value = 0.0
         cbf.gamma = 0.5
-        await stream_redis.set(cbf.redis_key, str(OPENING_CASH_USD))
         cbf._sync_to_replicas = AsyncMock(return_value=(True, 1))  # type: ignore[method-assign]
 
         fiscal = FiscalLimitGuard(fiscal_redis, daily_cap_usd=DAILY_CAP_USD)
@@ -994,8 +1071,14 @@ async def e2e_stack(
                 verification=receipt_check.verification,
             )
 
+        broker_actuator = BrokerActuator()
+        monkeypatch.setattr(broker_actuator, "actuate", _recording_actuate)
+        actuator_registry = ActuatorRegistry()
+        actuator_registry.register(broker_actuator, claims={"execute_trade"})
         monkeypatch.setattr(
-            finance_tool_provider._broker_actuator, "actuate", _recording_actuate
+            finance_tool_provider,
+            "get_actuator_registry",
+            lambda: actuator_registry,
         )
 
         stub_app = create_stub_app(environ={"CAGE_ENV": "staging"})
@@ -1041,21 +1124,11 @@ async def e2e_stack(
             base_url=BRIDGE_BASE_URL,
         )
 
-        # Wire real governed_financial_advisor GatewayClient + tools_router over ASGI.
+        # Wire real governed_financial_advisor GatewayClient over ASGI.
         monkeypatch.setattr(GatewayClient, "_instance", None)
         gw_client = GatewayClient()
         gw_client._http = gateway_http  # type: ignore[attr-defined]
         gw_client._base_url = GATEWAY_BASE_URL  # type: ignore[attr-defined]
-        monkeypatch.setattr(advisor_tools_api, "_gateway_client", gw_client)
-
-        advisor_app = FastAPI(title="CAGE Governed Financial Advisor Tools Surface")
-        advisor_app.include_router(advisor_tools_api.tools_router)
-        advisor_http = httpx.AsyncClient(
-            transport=httpx.ASGITransport(
-                app=advisor_app, client=(ADVISOR_POD_IP, 50000)
-            ),
-            base_url=ADVISOR_BASE_URL,
-        )
 
         worm_store = _InMemoryWORMStore()
 
@@ -1064,8 +1137,6 @@ async def e2e_stack(
                 gateway_asgi=gateway_asgi,
                 gateway_http=gateway_http,
                 bridge_http=bridge_http,
-                advisor_http=advisor_http,
-                advisor_api_key=advisor_api_key,
                 gateway_client=gw_client,
                 opa_client=opa_client,
                 stub_app=stub_app,
@@ -1086,10 +1157,11 @@ async def e2e_stack(
                 trust_anchors_path=trust_anchors_path,
                 recorded_executions=recorded_executions,
                 signed_partner_receipts=signed_partner_receipts,
+                webauthn_keys=webauthn_keys,
             )
         finally:
+            recon_trust.reset_reconciler_trust()
             reset_oidc_verifier()
-            await advisor_http.aclose()
             await bridge_http.aclose()
             await gateway_http.aclose()
             await stub_http.aclose()
@@ -1107,6 +1179,7 @@ def _merge_proxy_and_mcp() -> Starlette:
         return await inference_proxy.chat_completions(request, background_tasks)
 
     combined.mount("/", mcp_tool_server.app)
+    mcp_tool_server.app.state.redis = combined.state.redis
     return combined
 
 
@@ -1172,21 +1245,13 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
     )
     assert precheck_spoofed == "DENY"
 
-    # Real advisor tools_router defensive PII scrubbing check (_scrub_tool_params).
-    scrubbed_check = advisor_tools_api._scrub_tool_params(
-        {
-            "symbol": "AAPL",
-            "amount": 1200.0,
-            "memo": "Client SSN 123-45-6789 email jane.doe@example.org",
-        }
-    )
-    assert scrubbed_check["symbol"] == "AAPL"
-    assert scrubbed_check["amount"] == 1200.0
-    assert "123-45-6789" not in scrubbed_check["memo"]
-    assert "jane.doe@example.org" not in scrubbed_check["memo"]
+    # Defensive PII scrubbing check (scrub_pii).
+    scrubbed_memo = scrub_pii("Client SSN 123-45-6789 email jane.doe@example.org")
+    assert "123-45-6789" not in scrubbed_memo
+    assert "jane.doe@example.org" not in scrubbed_memo
 
     # =========================================================================
-    # Invariant 1: ALLOW ($1,200 AAPL) — proxy -> stub -> validate -> advisor /tools/execute
+    # Invariant 1: ALLOW ($1,200 AAPL) — proxy -> stub -> validate -> GatewayClient.execute_tool
     # =========================================================================
     allow_chat = await e2e_stack.advisor_chat(
         [
@@ -1205,8 +1270,8 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
     assert allow_args["symbol"] == "AAPL"
     assert allow_args["amount"] == 1200.0
 
-    # Preview via the real GatewayClient.validate_action (the advisor's path):
-    # the client verifies and unwraps the envelope; ALLOW, no seal, no debit.
+    # Preview via the real GatewayClient().sdk_client().preview() (the advisor's path):
+    # the client verifies the signed envelope; ALLOW, no seal, no debit.
     preview_params = {
         "symbol": allow_args["symbol"],
         "amount": allow_args["amount"],
@@ -1214,11 +1279,12 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
         "confidence": allow_args["confidence"],
         "side": allow_args["side"],
     }
-    allow_preview = await e2e_stack.gateway_client.validate_action(
-        "execute_trade", preview_params
+    sdk = await e2e_stack.gateway_client.sdk_client()
+    allow_preview = await sdk.preview(
+        "execute_trade", preview_params, "governed-financial-advisor"
     )
-    assert allow_preview["verdict"] == "ALLOW"
-    assert "seal" not in allow_preview
+    assert allow_preview.gateway_verdict == "ALLOW"
+    assert allow_preview.envelope is not None
     # The same request on the wire returns the signed envelope, which verifies
     # against the out-of-band gateway JWKS only.
     raw_allow = await e2e_stack.validate_action("execute_trade", preview_params)
@@ -1228,17 +1294,23 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
     allow_env = unwrap_governance_envelope(raw_allow_envelope)
     assert allow_env["verdict"] == "ALLOW"
     assert "seal" not in allow_env
+    # cbf.setup() sets the self-reported key to CashBarrier.initial_state (100_000),
+    # whereas enforcing posture resolves OPENING_CASH_USD (250_000) from the signed reconciler snapshot.
     assert float(
         await e2e_stack.stream_redis.get(e2e_stack.cbf.redis_key)
-    ) == pytest.approx(OPENING_CASH_USD)
+    ) != pytest.approx(OPENING_CASH_USD)
+    pre_balance, pre_meta = await e2e_stack.cbf._resolve_ground_truth_balance()
+    assert pre_balance == pytest.approx(OPENING_CASH_USD)
+    assert pre_meta["source"] == "reconciliation"
+    assert pre_meta["mode"] == "reconciled"
+    assert pre_meta["strict_mode"] is True
 
-    # Committing execution through real advisor POST /tools/execute -> GatewayClient -> gateway /tools/execute
+    # Committing execution through real CageClient.execute_tool -> gateway /tools/execute
     # mints & burns ES256 seal, actuates, and settles.
-    exec_allow = await e2e_stack.advisor_execute_tool("execute_trade", allow_args)
-    assert exec_allow.status_code == 200, exec_allow.text
-    exec_allow_json = exec_allow.json()
-    assert exec_allow_json["status"] == "SUCCESS"
-    assert exec_allow_json["output"].startswith("EXECUTED: AAPL x 1200.0")
+    exec_allow_outcome = await e2e_stack.advisor_execute_trade(allow_args)
+    assert exec_allow_outcome.status.value == "EXECUTED"
+    assert exec_allow_outcome.verified is True
+    assert exec_allow_outcome.message.startswith("EXECUTED: AAPL x 1200.0")
     assert len(e2e_stack.recorded_executions) == 1
     first_clearance = e2e_stack.recorded_executions[0]
     assert first_clearance.params["symbol"] == "AAPL"
@@ -1275,7 +1347,7 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
             {
                 "role": "tool",
                 "tool_call_id": allow_tc["id"],
-                "content": exec_allow_json["output"],
+                "content": exec_allow_outcome.message,
             },
         ]
     )
@@ -1305,7 +1377,9 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
         },
     )
     assert preview_deny.status_code == 403, preview_deny.text
-    deny_body = preview_deny.json()
+    deny_envelope = preview_deny.json()
+    assert deny_envelope.get("signature") is not None
+    deny_body = deny_envelope["payload"]
     assert deny_body["verdict"] == "DENIED"
     preview_deny_hash = deny_body.get("proof_hash")
     assert isinstance(preview_deny_hash, str) and len(preview_deny_hash) == 64
@@ -1314,6 +1388,8 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
     exec_deny = await e2e_stack.execute_tool("execute_trade_action", deny_args)
     assert exec_deny.status_code == 200
     exec_deny_json = exec_deny.json()
+    assert exec_deny_json["status"] == "ERROR"
+    assert exec_deny_json["outcome"]["status"] == "REFUSED"
     assert exec_deny_json["output"].startswith("BLOCKED:")
     assert isinstance(exec_deny_json.get("proof_hash"), str)
     assert len(exec_deny_json["proof_hash"]) == 64
@@ -1351,9 +1427,11 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
     # Attempting direct /tools/execute without HITL approval fails closed (real OPA MANUAL_REVIEW).
     unapproved_direct = await e2e_stack.execute_tool(
         "execute_trade_action",
-        {**defer_args, "transaction_id": str(uuid.uuid4())},
+        {**defer_args, "idempotency_key": str(uuid.uuid4())},
     )
     assert unapproved_direct.status_code == 200
+    assert unapproved_direct.json()["status"] == "ERROR"
+    assert unapproved_direct.json()["outcome"]["status"] == "REFUSED"
     assert unapproved_direct.json()["output"].startswith("BLOCKED:")
     if unapproved_direct.json().get("proof_hash"):
         observed_refusal_hashes.append(unapproved_direct.json()["proof_hash"])
@@ -1419,7 +1497,7 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
         await e2e_stack.escalate_oidc(defer_id, mallory_jwt, approver_sub=MALLORY_SUB)
     ).status_code == 403
 
-    # --- Negative Control #1d: missing or mismatched WebAuthn binding -> 400 (POAM-2026-196) ---
+    # --- Negative Control #1d: missing, partial, or forged WebAuthn assertion -> 400 (POAM-2026-210) ---
     alice_jwt = e2e_stack.mint_oidc_jwt(ALICE_SUB)
     missing_webauthn = await e2e_stack.escalate_oidc(
         defer_id, alice_jwt, body_override={}
@@ -1427,13 +1505,28 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
     assert missing_webauthn.status_code == 400
     assert missing_webauthn.json()["detail"]["error"] == "WEBAUTHN_BINDING_REQUIRED"
 
-    bad_webauthn = _make_webauthn_binding(defer_id, ALICE_SUB)
+    partial_webauthn = _make_webauthn_binding(defer_id, ALICE_SUB)
+    partial_resp = await e2e_stack.escalate_oidc(
+        defer_id, alice_jwt, body_override=partial_webauthn
+    )
+    assert partial_resp.status_code == 400
+    assert partial_resp.json()["detail"]["error"] == "WEBAUTHN_BINDING_REQUIRED"
+
+    bad_webauthn = e2e_stack.make_webauthn_assertion(defer_id, ALICE_SUB)
     bad_webauthn["challenge_binding"] = "00" * 32
     mismatched_webauthn = await e2e_stack.escalate_oidc(
         defer_id, alice_jwt, body_override=bad_webauthn
     )
     assert mismatched_webauthn.status_code == 400
     assert mismatched_webauthn.json()["detail"]["error"] == "APPROVAL_VALIDATION_FAILED"
+
+    forged_sig_webauthn = e2e_stack.make_webauthn_assertion(defer_id, ALICE_SUB)
+    forged_sig_webauthn["signature"] = "dGVzdC1zaWduYXR1cmU"
+    forged_sig_resp = await e2e_stack.escalate_oidc(
+        defer_id, alice_jwt, body_override=forged_sig_webauthn
+    )
+    assert forged_sig_resp.status_code == 400
+    assert forged_sig_resp.json()["detail"]["error"] == "APPROVAL_VALIDATION_FAILED"
 
     # --- Negative Control #1e: SoD self-approval (initiator == approver) -> 403 ---
     sod_queue = DeferQueue(e2e_stack.defer_redis)
@@ -1464,8 +1557,12 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
     premature_tx = str(uuid.uuid4())
     premature_exec = await e2e_stack.execute_tool(
         "execute_trade_action",
-        {**defer_args, "transaction_id": premature_tx, "deferred_id": defer_id},
+        {**defer_args, "idempotency_key": premature_tx, "deferred_id": defer_id},
     )
+    assert premature_exec.json()["status"] == "ERROR"
+    premature_outcome = premature_exec.json()["outcome"]
+    assert premature_outcome["status"] == "REFUSED"
+    assert premature_outcome["redemption_refusal"] == "QUORUM_INCOMPLETE"
     assert premature_exec.json()["output"].startswith("BLOCKED:")
     if premature_exec.json().get("proof_hash"):
         observed_refusal_hashes.append(premature_exec.json()["proof_hash"])
@@ -1485,7 +1582,7 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
     assert bob_resp.json()["status"] == "escalated"
 
     # Advisor asks stub to build redemption call carrying [CAGE_DEFERRED_ID:...], then
-    # executes through the real advisor tools_router (/tools/execute -> execute_trade)!
+    # executes through real GatewayClient.execute_tool -> gateway /tools/execute!
     redeem_tx = str(uuid.uuid4())
     redeem_chat = await e2e_stack.advisor_chat(
         [
@@ -1506,12 +1603,12 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
         ]
     )
     assert redeem_args["deferred_id"] == defer_id
-    assert redeem_args["transaction_id"] == redeem_tx
+    assert redeem_args["idempotency_key"] == redeem_tx
 
-    redeem_exec = await e2e_stack.advisor_execute_tool("execute_trade", redeem_args)
-    assert redeem_exec.status_code == 200, redeem_exec.text
-    assert redeem_exec.json()["status"] == "SUCCESS"
-    assert redeem_exec.json()["output"].startswith("EXECUTED: MSFT x 7500.0")
+    redeem_exec = await e2e_stack.advisor_execute_trade(redeem_args)
+    assert redeem_exec.status.value == "EXECUTED"
+    assert redeem_exec.verified is True
+    assert redeem_exec.message.startswith("EXECUTED: MSFT x 7500.0")
     assert len(e2e_stack.recorded_executions) == 2
     assert e2e_stack.recorded_executions[1].params["symbol"] == "MSFT"
     assert float(e2e_stack.recorded_executions[1].params["amount"]) == pytest.approx(
@@ -1524,8 +1621,12 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
     # --- Negative Control #2b: sequential & concurrent replay of approved deferred_id ---
     replay_exec = await e2e_stack.execute_tool(
         "execute_trade_action",
-        {**redeem_args, "transaction_id": str(uuid.uuid4())},
+        {**redeem_args, "idempotency_key": str(uuid.uuid4())},
     )
+    assert replay_exec.json()["status"] == "ERROR"
+    replay_outcome = replay_exec.json()["outcome"]
+    assert replay_outcome["status"] == "REFUSED"
+    assert replay_outcome["redemption_refusal"] == "CONSUMED"
     assert replay_exec.json()["output"].startswith("BLOCKED:")
     assert replay_exec.json().get("proof_hash")
     observed_refusal_hashes.append(replay_exec.json()["proof_hash"])
@@ -1558,7 +1659,7 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
             "execute_trade_action",
             {
                 **race_init_args,
-                "transaction_id": str(uuid.uuid4()),
+                "idempotency_key": str(uuid.uuid4()),
                 "deferred_id": race_defer_id,
             },
         ),
@@ -1566,12 +1667,16 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
             "execute_trade_action",
             {
                 **race_init_args,
-                "transaction_id": str(uuid.uuid4()),
+                "idempotency_key": str(uuid.uuid4()),
                 "deferred_id": race_defer_id,
             },
         ),
     )
     race_outputs = [race_res_a.json()["output"], race_res_b.json()["output"]]
+    race_statuses = sorted(
+        r.json()["outcome"]["status"] for r in (race_res_a, race_res_b)
+    )
+    assert race_statuses == ["EXECUTED", "REFUSED"], race_outputs
     blocked_race = [o for o in race_outputs if o.startswith("BLOCKED:")]
     succeeded_race = [o for o in race_outputs if o.startswith("EXECUTED: GOOGL")]
     assert len(succeeded_race) == 1, race_outputs
@@ -1919,3 +2024,80 @@ async def test_advisor_proxy_e2e_all_five_invariants_and_negative_controls(
     assert unknown_kid_check.verification is ReceiptVerification.INVALID
     assert unknown_kid_check.finding is not None
     assert unknown_kid_check.finding["code"] == "RECEIPT_UNKNOWN_KID"
+
+    # --- Negative Control #3d: CBF enforcing posture rejects gateway-signed or missing reconciler snapshot ---
+    snap_key = recon_mod.reconciled_state_key("finance.cash_balance")
+    raw_snap = await e2e_stack.stream_redis.get(snap_key)
+    assert raw_snap is not None
+    forged_snap = ReconciliationResult(
+        source="simulated:ground_truth",
+        state_scalar=OPENING_CASH_USD,
+        verified_at=time.time(),
+        sequence=99,
+        invariant_id="finance.cash_balance",
+        source_verified=True,
+    )
+    forged_rec = await e2e_stack.seal_signer.sign_decision_async(
+        recon_trust.snapshot_signing_payload(forged_snap)
+    )
+    forged_snap.signature = forged_rec.signature
+    forged_snap.kms_key_id = forged_rec.kid
+    forged_snap.signing_algorithm = forged_rec.algorithm
+    assert (
+        recon_trust.verify_snapshot_signature(
+            forged_snap,
+            expected_invariant_id="finance.cash_balance",
+        )
+        is False
+    )
+    await e2e_stack.stream_redis.set(snap_key, forged_snap.to_redis_payload())
+    forged_check = await e2e_stack.cbf.check_barrier("execute_trade", {"amount": 100.0})
+    assert forged_check.safe is False
+    assert (
+        forged_check.failure_kind
+        is cbf_mod.BarrierFailureKind.RECONCILIATION_UNAVAILABLE
+    )
+
+    await e2e_stack.stream_redis.delete(snap_key, recon_mod._REDIS_KEY_VERIFIED_BALANCE)
+    missing_check = await e2e_stack.cbf.check_barrier(
+        "execute_trade", {"amount": 100.0}
+    )
+    assert missing_check.safe is False
+    assert (
+        missing_check.failure_kind
+        is cbf_mod.BarrierFailureKind.RECONCILIATION_UNAVAILABLE
+    )
+
+
+def test_resolve_opa_bin_uses_native_opa_without_docker_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve native ``opa`` directly without probing ``docker``."""
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "/usr/bin/opa" if name == "opa" else "/usr/bin/docker",
+    )
+
+    def _unexpected_run(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("subprocess.run must never be called by _resolve_opa_bin")
+
+    monkeypatch.setattr(subprocess, "run", _unexpected_run)
+    assert _resolve_opa_bin() == "/usr/bin/opa"
+
+
+def test_resolve_opa_bin_returns_none_without_falling_back_to_docker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return ``None`` when ``opa`` is absent rather than falling back to ``docker``."""
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None
+    )
+
+    def _unexpected_run(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(
+            "subprocess.run must never probe docker when opa is absent"
+        )
+
+    monkeypatch.setattr(subprocess, "run", _unexpected_run)
+    assert _resolve_opa_bin() is None

@@ -19,7 +19,14 @@
 # verifies that stub domains without .rego policies (physical_ai) fail closed at
 # terraform plan via domain_opa_policies_guard and opa_policies preconditions.
 
-mock_provider "google" {}
+mock_provider "google" {
+  mock_data "google_monitoring_notification_channel" {
+    defaults = {
+      enabled = true
+      name    = "projects/cage-test-project/notificationChannels/12345"
+    }
+  }
+}
 mock_provider "helm" {}
 mock_provider "kubernetes" {}
 mock_provider "random" {}
@@ -48,12 +55,15 @@ variables {
 
   enforce_in_dev = false
 
-  langfuse_compliance_public_key = "fake-compliance-public-key"
-  langfuse_compliance_secret_key = "fake-compliance-secret-key"
-  trusted_operator_identities    = ["alice@example.org"]
-  operator_oidc_issuer           = "https://idp.example.org"
-  operator_oidc_audience         = "cage-compliance-bridge"
-  operator_jwks_uri              = "https://idp.example.org/.well-known/jwks.json"
+  langfuse_compliance_public_key    = "fake-compliance-public-key"
+  langfuse_compliance_secret_key    = "fake-compliance-secret-key"
+  trusted_operator_identities       = ["alice@hitl-test.internal", "bob@hitl-test.internal"]
+  operator_oidc_issuer              = "https://idp.hitl-test.internal"
+  operator_oidc_audience            = "cage-compliance-bridge"
+  operator_jwks_uri                 = "https://idp.hitl-test.internal/.well-known/jwks.json"
+  operator_webauthn_rp_id           = "console.hitl-test.internal"
+  operator_webauthn_allowed_origins = ["https://console.hitl-test.internal"]
+  live_test_operator_principals     = ["user:qa-operator@hitl-test.internal"]
 }
 
 run "healthcare_mounts_dosing_not_trade_in_gateway_sidecar" {

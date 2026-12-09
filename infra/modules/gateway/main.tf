@@ -128,6 +128,29 @@ resource "helm_release" "gateway" {
       condition     = length(setintersection(toset(var.trusted_client_identities), toset(var.canary_client_identities))) == 0
       error_message = "CAGE Invariant (POAM-2026-080 / SI-4): canary_client_identities must be disjoint from trusted_client_identities so real workloads are never classified as synthetic canary traffic and the canary never receives full trusted-client route scope."
     }
+    precondition {
+      condition = !local.is_prod_or_staging || (
+        var.allow_uncommissioned_webauthn ? (
+          !contains(["prod", "production"], lower(trimspace(var.cage_env))) &&
+          trimspace(var.webauthn_rp_id) == "" &&
+          length([for o in var.webauthn_allowed_origins : trimspace(o) if trimspace(o) != ""]) == 0
+          ) : (
+          trimspace(var.webauthn_rp_id) != "" &&
+          !can(regex("(?i)(?:@|\\.)example(?:\\.(?:com|org|net))?(?:$|[:/?#])", trimspace(var.webauthn_rp_id))) &&
+          length([for o in var.webauthn_allowed_origins : trimspace(o) if trimspace(o) != ""]) > 0 &&
+          alltrue([
+            for o in var.webauthn_allowed_origins :
+            startswith(trimspace(o), "https://") &&
+            !can(regex("(?i)(?:@|\\.)example(?:\\.(?:com|org|net))?(?:$|[:/?#])", trimspace(o)))
+          ])
+        )
+      )
+      error_message = "CAGE Invariant (IA-2 / POAM-2026-210 / POAM-2026-275 / POAM-2026-281): under an enforcing posture, gateway requires either a non-empty non-example webauthn_rp_id and non-empty https:// non-example webauthn_allowed_origins, or (non-prod only) allow_uncommissioned_webauthn=true with both WebAuthn inputs empty."
+    }
+    precondition {
+      condition     = !contains(["prod", "production"], lower(trimspace(var.cage_env))) || !var.allow_uncommissioned_webauthn
+      error_message = "CAGE Invariant (IA-2 / POAM-2026-210 / POAM-2026-281): allow_uncommissioned_webauthn is an opt-in non-production switch for deployments without a browser approval UI / registered HTTPS domain and is refused when cage_env is prod or production."
+    }
   }
 
   name      = "gateway-deployment"
@@ -639,6 +662,22 @@ locals {
           value = var.redis_auth_mode
         },
       ] : [],
+      [
+        {
+          name  = "CAGE_WEBAUTHN_RP_ID"
+          value = trimspace(var.webauthn_rp_id)
+        },
+        {
+          name  = "CAGE_WEBAUTHN_ALLOWED_ORIGINS"
+          value = join(",", [for o in var.webauthn_allowed_origins : trimspace(o) if trimspace(o) != ""])
+        },
+      ],
+      trimspace(var.webauthn_credentials_json) != "" ? [
+        {
+          name  = "CAGE_WEBAUTHN_CREDENTIALS_JSON"
+          value = trimspace(var.webauthn_credentials_json)
+        },
+      ] : [],
     )
     volumeMounts = concat(
       [
@@ -835,6 +874,11 @@ resource "kubernetes_service" "gateway" {
     labels = {
       app = "gateway"
     }
+    annotations = trimspace(var.backend_config_name) != "" ? {
+      "cloud.google.com/backend-config" = jsonencode({
+        default = trimspace(var.backend_config_name)
+      })
+    } : null
   }
 
   spec {

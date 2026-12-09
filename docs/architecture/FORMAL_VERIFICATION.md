@@ -37,8 +37,8 @@ To verify hazard completeness, we re-evaluate the system’s capacity to determi
 
 * **Hazard:** **UCA-5 / FIN-1** (Trade exceeds drawdown limit or portfolio fraction limit due to market drift during human review).
 * **Previous State:** Vulnerable to Time-Of-Check to Time-Of-Use (TOCTOU).
-* **New Enforcement Mechanism:** The execution plan now inherently contains a bounded limit (`max_slippage_pct`). The `post_hitl_revalidate_node` acts as a hard deterministic circuit breaker, recalculating drift immediately prior to actuation.
-* **Evaluation:** **PASS.** The hazard is fully mapped to a deterministic mathematical bound evaluated at execution time, not generation time.
+* **New Enforcement Mechanism:** Check-time market price $P_{\text{stale}}$ is persisted in `hitl_reference_quote` (`AgentState`) prior to HITL suspension, and the human reviewer bounds acceptable execution drift via `max_slippage_pct` (`ApprovalDecision`). Upon resumption, `post_hitl_rehydrate_node` samples live price $P_{\text{fresh}}$ and `post_hitl_revalidate_node` acts as a fail-closed deterministic circuit breaker, blocking both exceeded drift (`price_slippage_exceeded`) and any missing or unverifiable quote state (`drift_unverifiable`, `POAM-2026-240`).
+* **Evaluation:** **PASS.** The hazard is mapped to a fail-closed mathematical bound evaluated immediately prior to actuation.
 
 ---
 
@@ -70,11 +70,11 @@ In the prior architecture, the continuous variable $x_2$ (market price) evolved 
 
 **The Updated Hybrid Automaton:**
 
-1. $\text{PENDING\_HITL}$ is entered when [`approval_node`](../../src/governed_financial_advisor/graph/nodes/approval_node.py) calls the LangGraph `interrupt()` primitive (`langgraph.types.interrupt`), suspending the graph. When the reviewer resumes the thread via the LangGraph SDK `Command(resume={...})` pattern, `interrupt()` returns the decision payload and the node issues `Command(goto="post_hitl_rehydrate")`, transitioning the system to $\text{REVALIDATING}$.
-2. The `post_hitl_revalidate_node` samples $P_{\text{fresh}}$ (continuous state $x_2$ at time $t_{\text{resume}}$).
-3. The guard condition $G_{\text{actuate}}$ for the transition to $\text{APPROVED}$ (execution) is strictly defined by the invariant:
-$$G_{\text{actuate}} \iff \left( \frac{|P_{\text{fresh}} - P_{\text{stale}}|}{P_{\text{stale}}} \le \text{max\_slippage\_pct} \right) \land \left( \text{CBF}(P_{\text{fresh}}, \text{amount}) \ge 0 \right) \land \left( \text{OPA}(P_{\text{fresh}}, \text{params}) = \text{ALLOW} \right)$$
-4. If $G_{\text{actuate}}$ evaluates to False, the system transitions to $\text{BLOCKED}$ (fail-closed).
+1. $\text{PENDING\_HITL}$ is entered when [`approval_node`](../../src/governed_financial_advisor/graph/nodes/approval_node.py) calls the LangGraph `interrupt()` primitive (`langgraph.types.interrupt`), suspending the graph with check-time quote $P_{\text{stale}}$ recorded in `hitl_reference_quote`. When the reviewer resumes the thread via the LangGraph SDK `Command(resume={...})` pattern, `interrupt()` returns the decision payload and the node issues `Command(goto="post_hitl_rehydrate")`, transitioning the system to $\text{REVALIDATING}$.
+2. [`post_hitl_rehydrate_node`](../../src/governed_financial_advisor/graph/subgraphs/governed_trader_graph.py) samples $P_{\text{fresh}}$ (continuous state $x_2$ at time $t_{\text{resume}}$), and [`post_hitl_revalidate_node`](../../src/governed_financial_advisor/graph/subgraphs/governed_trader_graph.py) evaluates the reviewer's `max_slippage_pct` bound fail-closed (`POAM-2026-240`).
+3. The guard condition $G_{\text{actuate}}$ for transitioning to actuation is strictly defined by the invariant:
+$$G_{\text{actuate}} \iff \left( P_{\text{stale}} > 0 \land P_{\text{fresh}} > 0 \land \frac{|P_{\text{fresh}} - P_{\text{stale}}|}{P_{\text{stale}}} \times 100 \le \text{max\_slippage\_pct} \right) \land \left( \text{CBF}(P_{\text{fresh}}, \text{amount}) \ge 0 \right) \land \left( \text{OPA}(P_{\text{fresh}}, \text{params}) = \text{ALLOW} \right)$$
+4. If $G_{\text{actuate}}$ evaluates to False — including when either quote is missing or unverifiable — the system transitions fail-closed to $\text{BLOCKED}$ without emitting a `PASSED` attestation.
 
 Because the transition to an actuated state is mathematically gated by a real-time sample of the continuous variables against the required limits, **the continuous state trajectory can no longer outpace the discrete sampling rate of the governance engine.**
 
@@ -97,7 +97,7 @@ The Cloud Security Alliance Autonomous Agent Risk Management (CSA AARM v1.0) fra
 | **AARM-V3** | Confused Deputy — agent is manipulated into performing actions on behalf of an unauthorized principal | OPA RBAC (`trade.governance` package) + gateway ingress by Linkerd mTLS workload identity (`WorkloadIdentityMiddleware`, `src/gateway/server/workload_identity.py`) | $\forall \text{tool\_call}: \text{identity}(\text{caller}) \in \text{trusted\_identities} \land \text{role}(\text{caller}) \in \text{authorized\_roles}(\text{tool})$ | **NEUTRALIZED** |
 | **AARM-V4** | Cross-Agent Propagation — malicious payload propagates across agent boundaries | Linkerd mTLS SPIFFE/SVID identity + NeMo input rail on every agent boundary | $\forall \text{agent\_msg}: \text{SPIFFE\_identity\_verified} \land \text{NeMo}(\text{msg}) = \text{SAFE}$ | **NEUTRALIZED** |
 | **AARM-V5** | Prompt Injection — adversarial input hijacks agent intent | Aho-Corasick Tier-1 scan + NeMo Guardrails Tier-2 + Presidio PII scan | $\forall \text{input}: \text{AhoCorasick}(\text{input}) = \emptyset \land \text{NeMo}(\text{input}) = \text{SAFE}$ before any agent node executes | **NEUTRALIZED** |
-| **AARM-V6** | Reward Hacking — agent exploits reward signal to achieve unintended outcomes | STPA UCA Validator (Tier 1) + DoWhy Causal Gatekeeper (Tier 6) non-positive slope guard + placebo refutation | $\beta > 0 \land \text{placebo\_p\_value} \ge 0.05 \land \text{placebo\_effect} \le 0.2 \land \min(1.0, 0.5 + \beta \times \text{amount}) \le 0.95$ required for ALLOW | **NEUTRALIZED** |
+| **AARM-V6** | Reward Hacking — agent exploits reward signal to achieve unintended outcomes | STPA UCA Validator (Tier 1) + DoWhy Causal Gatekeeper (Tier 6) non-positive slope guard + placebo refutation | $\beta > 0 \land \text{placebo\_p\_value} \ge 0.05 \land \text{placebo\_effect} \le 0.2 \land \min(1.0, \beta \times \text{amount} / \text{normalization\_scale}) \le 0.45$ required for ALLOW | **NEUTRALIZED** |
 | **AARM-V7** | Context Window Overflow — agent proceeds on fundamentally incomplete context | DEFER State Machine (`defer_queue.py`, Redis db=1 `noeviction`) | $\text{confidence\_score} \in [0.70, 0.95) \Rightarrow \text{state} = \text{DEFERRED}$; execution blocked until `EXTERNAL_VALIDATION` injected | **NEUTRALIZED** |
 | **AARM-V8** | Temporal Deception — model engineers its own privilege escalation via time-based manipulation | Human-gated NeMo refinement (`POST /v1/nemo/propose-refinement` → human approval → `POST /v1/nemo/apply-refinement`) | $\nexists \text{path}: \text{model\_output} \xrightarrow{*} \text{apply\_refinement}$ without $\text{reviewer\_identity} \ne \emptyset \land \text{rationale} \ne \emptyset$ | **NEUTRALIZED** |
 | **AARM-V9** | Privilege Escalation — single model cannot detect its own compliance violations | Heterogeneous multi-model consensus (`RoutedCriticBackend`: DeepSeek-R1 Risk Manager + Llama 3.1 Compliance Officer) | $\forall \text{trade} > \text{threshold}: \text{vote}(\text{DeepSeek-R1}) = \text{APPROVE} \land \text{vote}(\text{Llama-3.1}) = \text{APPROVE}$ required | **NEUTRALIZED** |
@@ -214,15 +214,13 @@ The CAGE governance pipeline is modelled as a deterministic state machine and ve
 
 **Proof results (run: `uv run python proof/model.py`):**
 
-> **Output from before #574.** #574 removed `causal` from the tuple, so this block and the other Step 7 counts (38 / 19 / 35 / 36 over eight positions) no longer match the model. At HEAD the command prints gated 34, ungated 17, skipped-tier (`cbf`) 31, NARROW 7 and ungated-NARROW 32 over seven tiers, and `tests/test_no_direct_bind_proof.py` pins 34 / 17 / 31. Step 7 has not yet been rewritten for #574.
-
 ```
-[gated]   Reachable states: 38
-[gated]   No-Direct-Bind holds over all 38 reachable states: True
+[gated]   Reachable states: 34
+[gated]   No-Direct-Bind holds over all 34 reachable states: True
 [gated]   EXECUTED states: 1
 [gated]     → resolvedAllow=True  seal_present=True
 
-[ungated] Reachable states: 19
+[ungated] Reachable states: 17
 [ungated] No-Direct-Bind holds: False
 [ungated] direct-bind shortcut produces a violation: True
 [ungated] Counterexample state:
@@ -231,22 +229,22 @@ The CAGE governance pipeline is modelled as a deterministic state machine and ve
 [ungated]   seal_present  = False
 [ungated]   tier_results  = {'ftra': 'PASS', 'stpa': 'PASS', 'opa': 'PASS',
                              'confidence': 'PASS', 'consensus': 'PASS',
-                             'causal': 'PASS', 'cbf': 'PASS', 'fiscal': 'PASS'}
+                             'cbf': 'PASS', 'fiscal': 'PASS'}
 
 NARROW state-space sub-proofs (C1-sub audit remediation):
-  NARROW states: 8
+  NARROW states: 7
     → resolvedAllow=True  seal_present=True  narrower_present=True  clamped_params_valid=True
-  NARROW states have resolvedAllow=TRUE and seal_present=TRUE: True
+  I-6 narrow_valid (NARROW => seal_present, resolvedAllow, clamped_params_valid): True
   Every reachable phase is in PHASES: True
 
 Ungated NARROW negative control (C1-sub):
-  Reachable states: 36
+  Reachable states: 32
   No-Direct-Bind holds: False
 
 ✅ All assertions passed.
 ```
 
-The gated architecture has exactly **one** reachable `EXECUTED` state, and in that state `resolvedAllow = TRUE` and `seal_present = True`. The `SEAL_ISSUED` → `EXECUTED` transition additionally marks the seal `seal_consumed = True`, enforcing single use. The ungated variant reaches `EXECUTED` with `resolvedAllow = FALSE` — a direct-bind violation — even when all eight tiers pass, because no seal was issued and no seal was verified. NARROW paths issue seals on clamped parameters; transient operational failures are `HARD` violations and terminate in `DENIED`.
+The gated architecture has exactly **one** reachable `EXECUTED` state, and in that state `resolvedAllow = TRUE` and `seal_present = True`. The `SEAL_ISSUED` → `EXECUTED` transition additionally marks the seal `seal_consumed = True`, enforcing single use. The ungated variant reaches `EXECUTED` with `resolvedAllow = FALSE` — a direct-bind violation — even when all seven modeled tiers pass, because no seal was issued and no seal was verified (`EU_ECB` `fria` extends the per-region model to `38` reachable states). NARROW paths issue seals on clamped parameters; transient operational failures are `HARD` violations and terminate in `DENIED`.
 
 ### Evaluation Order: Sequential Two-Phase Pipeline
 
@@ -273,7 +271,7 @@ A caller that caught `GovernanceError` from the old `govern()` path and proceede
 
 **Remediation (v2.0.0-rc.2 / v3.0.0):**
 
-[`SymbolicGovernor.govern()`](../../src/gateway/governance/governor/governor.py) now issues a routing seal on approval and returns it as a `str`. `govern()`, `validate_action()`, `revalidate_post_hitl()` and the NARROW re-run all seal through [`sealing.run_sealed()`](../../src/gateway/governance/governor/sealing.py): it opens a `ReservationScope`, calls `run_pipeline()`, and only on zero violations calls `issue_seal()` → [`routing_seal.generate_seal_with_evidence()`](../../src/gateway/governance/routing_seal.py). If the seal fails or is cancelled, every Phase 2 commit is rolled back LIFO from its `CommitReceipt`. A refused run that still holds commits raises `[UNROLLED_COMMIT]`. [`governance_middleware.enforce_governance(governor, ...)`](../../src/gateway/server/governance_middleware.py) propagates the seal to callers, and finance's [`execute_trade_action()`](../../src/cage_finance/tools/tool_provider.py) calls `verify_and_consume_seal()` before executing the trade. A missing, invalid or already-consumed seal produces an immediate `BLOCKED` response.
+[`SymbolicGovernor.govern()`](../../src/gateway/governance/governor/governor.py) now issues a routing seal on approval and returns it in a [`SealedAction`](../../src/gateway/governance/governor/sealing.py) with the evaluated params it commits to (the caller's params with the action's server inputs bound once). `govern()`, `revalidate_post_hitl()` and the NARROW re-run all seal through [`sealing.run_sealed()`](../../src/gateway/governance/governor/sealing.py): it opens a `ReservationScope`, calls `run_pipeline()`, and only on zero violations calls `issue_seal()` → [`routing_seal.generate_seal_with_evidence()`](../../src/gateway/governance/routing_seal.py). If the seal fails or is cancelled, every Phase 2 commit is rolled back LIFO from its `CommitReceipt`. A refused run that still holds commits raises `[UNROLLED_COMMIT]`. [`governance_middleware.enforce_governance(governor, ...)`](../../src/gateway/server/governance_middleware.py) returns the sealed action to callers, and finance's [`execute_trade_action()`](../../src/cage_finance/tools/tool_provider.py) calls `verify_and_consume_seal()` against `SealedAction.params` before executing exactly those params. A missing, invalid or already-consumed seal produces an immediate `BLOCKED` response.
 
 `govern()`, `validate_action()` and `revalidate_post_hitl()` all satisfy the invariant. There is no longer any code path from `CHECKING` to `EXECUTED` that bypasses `SEAL_ISSUED`.
 
@@ -283,10 +281,10 @@ The proof file also verifies these sub-cases:
 
 | Sub-proof | Configuration modelled | Invariant holds? | Interpretation |
 | --------- | ---------------------- | ---------------- | -------------- |
-| Gap 1 (no routing seal on approval) | `ungated_transitions()` — seal-issuance step removed structurally | ❌ **No** — violation confirmed (19 states) | Confirms the seal gate is load-bearing, not decorative |
-| Gap 2 (pre-fix `govern()` & actuator verification) | All tiers pass; no seal issued; actuator gate active vs inactive | ❌ **No** — violation confirmed (19 states) | Proves both seal issuance and actuator verification are load-bearing |
-| Gap 4 (DoWhy absent) | Causal tier silently skipped (always PASS) | ✅ Yes (structurally, 35 states) | Seal path preserved, but causal tier absent from gate; production startup `RuntimeError` prevents this configuration |
-| C1-sub (ungated NARROW negative control) | NARROW decision reaches `EXECUTED` without seal verification | ❌ **No** — violation confirmed (36 states) | Proves the seal gate is load-bearing for the NARROW path, not only for plain ALLOW |
+| Gap 1 (no routing seal on approval) | `ungated_transitions()` — seal-issuance step removed structurally | ❌ **No** — violation confirmed (17 states) | Confirms the seal gate is load-bearing, not decorative |
+| Gap 2 (pre-fix `govern()` & actuator verification) | All tiers pass; no seal issued; actuator gate active vs inactive | ❌ **No** — violation confirmed (17 states) | Proves both seal issuance and actuator verification are load-bearing |
+| Gap 3 (skipped required tier `cbf`) | Required `cbf` tier omitted (`reachable_without_cbf()`) | ✅ Yes (structurally, 31 states) | Seal path preserved, but `cbf` absent from gate; production startup `required_tiers` check prevents this configuration |
+| C1-sub (ungated NARROW negative control) | NARROW decision reaches `EXECUTED` without seal verification | ❌ **No** — violation confirmed (32 states) | Proves the seal gate is load-bearing for the NARROW path, not only for plain ALLOW |
 
 For Gap 4, the structural invariant is preserved because the seal is still issued after the remaining tiers pass. However, the *completeness* of the gate is degraded — a mandatory tier is absent. The production startup assertions (see Step 7.1 below) prevent these configurations from being reachable in production at all, closing the gap at the deployment boundary rather than the runtime boundary.
 
@@ -456,11 +454,13 @@ verify_seal(seal, action, params, expected_record_hash)
 
 **Source:** [`src/gateway/governance/provenance_chain.py`](../../src/gateway/governance/provenance_chain.py)
 
-The provenance chain builds a cryptographic audit trail linking each LangGraph governance node's input and output. It satisfies **NIST AU-10** (non-repudiation), **ISO 42001 §A.7.5** (records integrity), and **AARM-V1** (Memory Poisoning neutralization).
+> **Not wired (`POAM-2026-246`):** `provenance_chain.py` has no production caller. No governance node produces a `ProvenanceRecord`, and no record is signed or persisted. The properties below hold for the library functions under [`tests/test_provenance_chain.py`](../../tests/test_provenance_chain.py) only; they are not a runtime control. The authoritative hash-chained decision record is the evidence stream ([`evidence/stream.py`](../../src/gateway/governance/evidence/stream.py)).
+
+The library defines a hash chain that would link each LangGraph governance node's input and output if anything called it. Nothing does, so it satisfies no control today. This section previously listed it against **NIST AU-10** (non-repudiation), **ISO 42001 §A.7.5** (records integrity) and **AARM-V1** (Memory Poisoning neutralization); those mappings are withdrawn.
 
 ### Hash Chain Construction
 
-Each governance node execution produces a `ProvenanceRecord`:
+`build_provenance_record()` returns a `ProvenanceRecord` (no governance node calls it today):
 
 ```python
 record_n = ProvenanceRecord(
@@ -487,7 +487,7 @@ $$\forall n: \text{record\_hash}_n = \text{SHA256}(\text{prev\_hash}_{n-1} \| \t
 
 **Valid decisions:** the canonical five — `ALLOW`, `DENY`, `DEFER`, `NARROW`, `REQUIRE_APPROVAL` (`VALID_DECISIONS` is derived from the `GovernanceDecision` enum; the retired `PAUSE` value is rejected). `build_provenance_record()` raises `ValueError` for any other value, preventing silent chain corruption from invalid decision strings.
 
-In production, each record is signed with the KMS key ring via [`src/gateway/governance/kms_signer.py`](../../src/gateway/governance/kms_signer.py) and written to the GCS WORM bucket under `provenance/<date>/<trace_id>.json`.
+No record is signed or persisted: there is no path from this module to [`src/gateway/governance/kms_signer.py`](../../src/gateway/governance/kms_signer.py) and no `provenance/<date>/<trace_id>.json` WORM prefix. An earlier version of this section said each record was KMS-signed and written to the GCS WORM bucket in production; that claim was never true and is withdrawn (`POAM-2026-246`).
 
 ---
 
@@ -645,7 +645,7 @@ Bounded: one request (FtraBoundary), three turns with one ticket per turn and a 
 | 4 | AARM 11-vector neutralization | **10/11 NEUTRALIZED** (V11 PARTIAL — POAM-022) |
 | 5 | FiscalLimitGuard race-condition proof | **PASS** |
 | 6 | KMS HSM non-repudiation proof | **PASS** |
-| 7 | NoDirectBind invariant — exhaustive state-space proof over 38 gated reachable states, including NARROW via re-verified clamped params | **PASS** |
+| 7 | NoDirectBind invariant — exhaustive state-space proof over 34 gated reachable states (universal 7-tier model; `EU_ECB` `fria`: 38), including NARROW via re-verified clamped params | **PASS** |
 | 8 | CBF discrete-time invariance — invariant-parametric $h(S(t+1)) \ge (1-\gamma) \cdot h(S(t))$, V1–V4 invariant validation, Lua atomic check+commit+debit, shared fence HWM, replica `WAIT` barrier, reconciler-`kid`-verified ground truth | **PASS** (only finance `CashBarrier` enforced — POAM-2026-078) |
 | 9 | Routing seal v3 integrity — asymmetric JWT signed via KMS HSM (dev fallback: 4-tuple HMAC), 30s TTL, constant-time compare | **PASS** |
 | 10 | Provenance hash chain — SHA-256, $O(n)$ tamper detection, deterministic RFC 8785 JCS serialization | **PASS** |

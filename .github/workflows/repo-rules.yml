@@ -55,6 +55,11 @@ jobs:
       # Standard library only. The token raises the API rate limit; the
       # endpoints are readable without one on a public repository.
       - name: Compare live rules with the documented configuration
-        run: python scripts/check_repo_rules.py
+        run: |
+          if [ "${GITHUB_REPOSITORY}" = "google/cybernetic-agent-governance-engine" ]; then
+            python scripts/check_repo_rules.py
+          else
+            python scripts/check_repo_rules.py --repo google/cybernetic-agent-governance-engine
+          fi
         env:
           GITHUB_TOKEN: ${{ github.token }}

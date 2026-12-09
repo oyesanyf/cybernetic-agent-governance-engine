@@ -39,7 +39,7 @@ We also employ **Systems-Theoretic Process Analysis (STPA)** to identify and mit
 
 ### 2. The Dynamic Risk-Adaptive Stack
 
-The architecture enforces "Defense in Depth" through a **8-tier `SymbolicGovernor` pipeline** (`Tier 0.5` through `Tier 6`, executed in two phases via `run_pipeline()` in `src/gateway/governance/governor/pipeline.py`) backed by supporting infrastructure layers and the broader **15 security & governance control points** wrapping the entire system.
+The architecture enforces "Defense in Depth" through a **7-tier deterministic `SymbolicGovernor` pipeline** (`ftra, stpa, opa, confidence, consensus, cbf, fiscal` in `TIER_LABELS` in `proof/model.py`, plus opt-in `causal` and regional `EU_ECB` `fria`, executed in two phases via `run_pipeline()` in `src/gateway/governance/governor/pipeline.py`) backed by supporting infrastructure layers and the broader control points wrapping the entire system.
 
 > **See also:** [`docs/governance/NEURO_SYMBOLIC_GOVERNANCE.md`](NEURO_SYMBOLIC_GOVERNANCE.md) for the full neuro-symbolic architecture detail.
 
@@ -54,15 +54,15 @@ NeMo Guardrails runs **before** the governor pipeline is invoked. It is integrat
 - **No governance context injection:** NeMo input rails do not run STPA/CBF checks or receive their results. The former `pre_check()` context injection was removed (#261) because no Colang flow consumed it; all governance checks run once, in the governor pipeline.
 - **Observability (ISO 42001):** A custom `NeMoOTelCallback` intercepts every guardrail intervention and emits an OpenTelemetry span with `langfuse.trace.metadata.guardrail.outcome` and `langfuse.trace.metadata.iso.control_id="A.6.2.8"`.
 
-#### The 8-Tier Two-Phase Governance Pipeline (`SymbolicGovernor` / `run_pipeline()`)
+#### The 7-Tier Two-Phase Governance Pipeline (`SymbolicGovernor` / `run_pipeline()`, Plus Opt-In `causal` / `fria`)
 
-The `SymbolicGovernor` in `src/gateway/governance/governor/governor.py` (orchestrated by `run_pipeline()` in `src/gateway/governance/governor/pipeline.py`) is the central enforcement engine. Tier labels follow the authoritative `TIER_LABELS` mapping in `proof/model.py` (`Tier 0.5` through `Tier 6`). Execution is split into **Phase 1** (sequential read-only validation stages) and **Phase 2** (sequential mutating commit stages with LIFO rollback via `ReservationScope`), where Phase 2 **commits** only if all Phase 1 stages produce zero violations (non-`HARD` findings run it as a side-effect-free preview instead; see [Two-Phase Pipeline Execution](#two-phase-pipeline-execution-phase-1-read-only--phase-2-mutating-commitrollback)):
+The `SymbolicGovernor` in `src/gateway/governance/governor/governor.py` (orchestrated by `run_pipeline()` in `src/gateway/governance/governor/pipeline.py`) is the central enforcement engine. The 7 universal deterministic kernel tiers follow `TIER_LABELS` in `proof/model.py` (`ftra, stpa, opa, confidence, consensus, cbf, fiscal`, with opt-in `causal` and `EU_ECB` `fria` layers composed when enabled). Execution is split into **Phase 1** (sequential read-only validation stages) and **Phase 2** (sequential mutating commit stages with LIFO rollback via `ReservationScope`), where Phase 2 **commits** only if all Phase 1 stages produce zero violations (non-`HARD` findings run it as a side-effect-free preview instead; see [Two-Phase Pipeline Execution](#two-phase-pipeline-execution-phase-1-read-only--phase-2-mutating-commitrollback)):
 
 | Tier | Phase | Name | Implementation | Notes |
 |------|-------|------|---------------|-------|
 | **Tier 0.5** | Phase 1 (Read-Only) | FTRA Action Classification & Reachability | `FtraStage.run()` (`src/gateway/governance/governor/stages/ftra.py`, `src/gateway/governance/ftra/`) | Validates semantic tool parameters and classifies actions (`IRREVERSIBLE_TERMINAL`, `REVERSIBLE`, `READ_ONLY`) against the signed terminal registry; complements the pre-execution graph gate (`create_ftra_node()`). |
 | **Tier 1** | Phase 1 (Read-Only) | STPA UCA Constraint Check | `StpaStage.run()` (`src/gateway/governance/governor/stages/stpa.py`, `src/gateway/governance/stpa_validator.py`) | Evaluates ontology-defined Unsafe Control Actions (`src/cage_finance/stpa/uca_rules.py`). Every finding is `HARD`: a UCA is never routable to a human, so `StpaStage` promotes any non-`HARD` kind a validator returns. |
-| **Tier 3b** | Phase 1 (Read-Only) | OPA Policy Evaluation | `OpaStage.run()` / `OPAClient.evaluate_policy()` (`src/gateway/governance/governor/stages/opa.py`, `src/gateway/core/policy.py`) | Evaluates declarative Rego policy (`src/cage_finance/opa/trade_governance.rego`, `deployment/system_authz.rego`) prior to any state mutation and records `opa_verdict` on `StageContext`. |
+| **Tier 3b** | Phase 1 (Read-Only) | OPA Policy Evaluation | `OpaStage.run()` / `OPAClient.evaluate_policy()` (`src/gateway/governance/governor/stages/opa.py`, `src/gateway/core/policy.py`) | Evaluates declarative domain Rego policies (`src/cage_finance/opa/trade_governance.rego`, `src/cage_healthcare/opa/dosing_governance.rego`) prior to any state mutation and records `opa_verdict` on `StageContext`. |
 | **Tier 2** | Phase 1 (Read-Only) | Agentic Confidence Gate | `ConfidenceStage.run()` (`src/gateway/governance/governor/stages/confidence.py`) | Checks self-reported confidence against the universal band, `get_agent_confidence_threshold()` (0.95 in every region) and `get_confidence_defer_floor()` (0.70). Runs after `stpa` and `opa`, so it is reached only over a clean STPA check and a decided OPA verdict (both refuse with `HARD` otherwise). |
 | **Tier 2b** | Phase 1 (Read-Only) | Regional Trade-Confidence Floor | `TradeConfidenceTier.evaluate()` (`src/cage_finance/tiers/trade_confidence_tier.py`) | Finance only, trade execution only: confidence below the region's `domains.finance.confidence.min_trade_confidence.value` (0.95 `US_FED`, 0.96 `APAC_MAS`, 0.97 `EU_ECB`, from the regional overlay) is `HITL` at or above the universal `defer_floor` and `DEFERRABLE` below it. The tier is built from the plugin's `NormBinding` for `confidence.min_trade_confidence`, so it enforces exactly the value a warrant refers to. |
 | **Tier 2c** | Phase 1 (Read-Only) | Warrant Reliance Gate | `WarrantStage.run()` (`src/gateway/governance/governor/stages/warrant.py`) | Only for norms a region marks `requires_warrant` (`EU_ECB` trade-confidence floor). For each warranted `NormBinding` that governs the action, reads the warrant through the kernel `WarrantCache` (`src/gateway/governance/warrant/cache.py`) over the `WarrantSource` seam (`src/gateway/governance/seams/warrant.py`, selected by `CAGE_WARRANT_SOURCE`) and verifies standing with `WarrantStandingVerifier` against the deployment jurisdiction and the binding's `governing_version`. A missing, revoked, suspended, expired, out-of-scope, version-mismatched or tampered warrant, a source error or a fetch timeout, or a cached warrant older than the 60 s freshness window (`warrant.max_age_seconds`) whose re-fetch failed (`INELIGIBLE_STALE`) is one `RELIANCE_INELIGIBLE` finding per norm. It never short-circuits: OPA, STPA and FTRA still run, so a warrant failure never masks a `DENY`. Re-run under `POST_HITL` (`POST_HITL_READ_ONLY_STAGES` in `src/gateway/governance/governor/pipeline.py`), through the same freshness window, so a revocation CAGE observes at revalidation (a warrant last received more than `warrant.max_age_seconds` earlier is re-fetched first) defers with no seal and no phase-2 commit while the human approval stays unspent and redeemable. Every evaluated norm also yields a `RelianceRecord` (`src/gateway/governance/warrant/reliance.py`, always `UNVERIFIED`) that the decision's artefact carries: the seal's evidence record (inside `record_hash`), the `DeferToken` and its `GOVERNANCE_DEFERRAL` event, or the `RefusalReceipt` (inside `proof_hash`). |
@@ -107,8 +107,8 @@ The following components are essential infrastructure but are **not** numbered g
 | `junior` | $5,000      | $5,001 – $10,000      | > $10,000    |
 | `senior` | $500,000    | $500,001 – $1,000,000 | > $1,000,000 |
 
-- **Canonical policy:** `src/cage_finance/opa/trade_governance.rego` (package `trade.governance`).
-- **System authorization:** `deployment/system_authz.rego` — enforces SR 26-2 §IV.B `confidence_sufficient ≥ 0.95` for agentic trade execution (OPA is sole enforcer; Python check is a fast-fail pre-check only).
+- **Canonical policies:** domain Rego bundles (`src/cage_finance/opa/trade_governance.rego`, `src/cage_healthcare/opa/dosing_governance.rego`).
+- **System-wide confidence & quota bounds:** enforced in-kernel by `ConfidenceStage` (`src/gateway/governance/governor/stages/confidence.py`) and `TokenQuotaProxy` (`src/gateway/governance/token_quota_proxy.py`); the earlier unmounted `system_authz.rego` file was removed in `#694`.
 - **Infrastructure:** OPA runs as a standalone service in the `default` namespace; the gateway calls it via the `OPAClient` with a `CircuitBreaker` (5 consecutive upstream failures → 30s open-circuit, then one half-open probe; DENY-on-open). Decisions are never cached.
 
 ---
@@ -117,9 +117,9 @@ The following components are essential infrastructure but are **not** numbered g
 
 > **Sources:** [`src/gateway/governance/governor/governor.py`](../../src/gateway/governance/governor/governor.py), [`src/gateway/governance/governor/pipeline.py`](../../src/gateway/governance/governor/pipeline.py), [`proof/model.py`](../../proof/model.py)
 
-`SymbolicGovernor` and `run_pipeline()` implement a strict **8-tier, two-phase governance pipeline** (`TIER_LABELS` in `proof/model.py`: `Tier 0.5` through `Tier 6`). Every tool execution request must pass all applicable Phase 1 read-only stages with zero violations before Phase 2 mutating stages commit, and all Phase 2 stages must commit cleanly before a routing seal is issued.
+`SymbolicGovernor` and `run_pipeline()` implement a strict **7-tier deterministic two-phase governance pipeline** (`TIER_LABELS` in `proof/model.py`: `ftra, stpa, confidence, cbf, opa, fiscal, consensus`), extended by opt-in `causal` (`CAGE_CAUSAL_TIER_ENABLED`) and regional `EU_ECB` `fria`. Every tool execution request must pass all applicable Phase 1 read-only stages with zero violations before Phase 2 mutating stages commit, and all Phase 2 stages must commit cleanly before a routing seal is issued.
 
-### 8-Tier Pipeline (`proof/model.py` Tier Labels)
+### 7-Tier Universal Pipeline (`proof/model.py` `TIER_LABELS`, Plus Opt-In `causal`)
 
 | Tier | Stage ID | Phase | Name | Key Invariant / Action | Source Module |
 |------|----------|-------|------|------------------------|---------------|
@@ -127,10 +127,10 @@ The following components are essential infrastructure but are **not** numbered g
 | **Tier 1** | `stpa` | Phase 1 | STPA/STAMP UCA validation | `StpaStage.run()` / `STPAValidator.validate()` checks Unsafe Control Actions defined in the ontology | `src/gateway/governance/governor/stages/stpa.py`, `src/gateway/governance/stpa_validator.py` |
 | **Tier 2** | `confidence` | Phase 1 | Agent confidence | Checks self-reported confidence against `get_agent_confidence_threshold()` (default 0.95) | `src/gateway/governance/governor/stages/confidence.py` |
 | **Tier 3a** | `cbf` | Phase 2 | Control Barrier Function | `atomic_verify_and_commit()` — Lua atomic Redis check+commit; reads KMS-signed reconciled balance (POAM-023); commits in Phase 2 only after Phase 1 produces zero violations | `src/gateway/governance/safety/cbf_engine.py`, `src/cage_finance/tiers/cbf_tier.py` |
-| **Tier 3b** | `opa` | Phase 1 | OPA policy evaluation | `OpaStage.run()` / `OPAClient.evaluate_policy()` evaluates Rego policy in Phase 1 prior to any state mutation | `src/gateway/governance/governor/stages/opa.py`, `src/cage_finance/opa/trade_governance.rego`, `deployment/system_authz.rego` |
+| **Tier 3b** | `opa` | Phase 1 | OPA policy evaluation | `OpaStage.run()` / `OPAClient.evaluate_policy()` evaluates Rego policy in Phase 1 prior to any state mutation | `src/gateway/governance/governor/stages/opa.py`, `src/cage_finance/opa/trade_governance.rego`, `src/cage_healthcare/opa/dosing_governance.rego` |
 | **Tier 4** | `fiscal` | Phase 2 | Fiscal Limit Pre-Reservation | `FiscalLimitGuard.reserve()` atomically reserves the daily fiscal cap in Redis (Lua script, read-write) in Phase 2. `FiscalLimitGuard.release()` returns it via `ReservationScope` if a downstream stage fails; `FiscalLimitGuard.confirm()` makes it permanent once the trade executes; an unsettled reservation is reclaimed after its TTL. | `src/cage_finance/safety/fiscal_limit_guard.py`, `src/cage_finance/tiers/fiscal_tier.py` |
 | **Tier 5** | `consensus` | Phase 1 | Consensus (high-value trades) | Unanimous multi-critic gate; threshold $10,000 USD (US_FED); 10-second per-critic timeout (`CONSENSUS_CRITIC_TIMEOUT_S`, default `10.0`s). Degraded-quorum routing: `ERROR + APPROVE → ESCALATE` (HITL) is explicitly handled. | `src/gateway/governance/consensus/engine.py`, `src/cage_finance/tiers/consensus_tier.py` |
-| **Tier 6** | `causal` | Phase 1 | Causal gatekeeper | DoWhy `CausalModel` + Placebo Treatment Refuter (50 sims, p < 0.05, \|eff\| > 0.2); `asyncio.to_thread` dispatch. Redis connection errors are fail-closed (raise `RuntimeError`); absent keys return `None` (first-boot safe). | `src/gateway/governance/causal/gatekeeper.py`, `src/cage_finance/tiers/causal_tier.py` |
+| *(opt-in)* | `causal` | Phase 1 | Causal gatekeeper | DoWhy `CausalModel` + Placebo Treatment Refuter (50 sims, p < 0.05, \|eff\| > 0.2); `asyncio.to_thread` dispatch. Redis connection errors are fail-closed (raise `RuntimeError`); absent keys return `None` (first-boot safe). | `src/gateway/governance/causal/gatekeeper.py`, `src/cage_finance/tiers/causal_tier.py` |
 
 > **Note:** PII sanitization (`src/gateway/governance/pii_sanitizer.py`) and confabulation scoring (`src/gateway/governance/confabulation_scorer.py`) are **not** sequential stages of `run_pipeline()`. PII sanitization runs inside `src/gateway/governance/uca_logger.py` immediately before a UCA audit record is written to the WORM ledger. Confabulation scoring is a standalone Langfuse observability metric computed independently of the governance decision path.
 
@@ -146,7 +146,7 @@ This invariant is enforced structurally: `validate_action()` is the single choke
 
 In `src/gateway/governance/governor/pipeline.py`, `run_pipeline()` separates read-only validation stages from state-mutating reservation stages:
 
-1. **Phase 1 — Sequential Read-Only Validation:** Executes `ftra` (Tier 0.5) → `stpa` (Tier 1) → `opa` (Tier 3b) → `confidence` (Tier 2) → Phase-1 domain tiers (`consensus` Tier 5, `causal` Tier 6) → jurisdiction tiers (`fria`, `EU_ECB` only; see [FRIA Tier](#fria-tier--eu_ecb-only-phase-1-after-causal)). Because every STPA finding and every undecided OPA verdict is `HARD`, `confidence` only ever runs over a clean STPA check and a decided OPA verdict. Evaluation stops immediately at the first `ViolationKind.HARD` violation.
+1. **Phase 1 — Sequential Read-Only Validation:** Executes `ftra` (Tier 0.5) → `stpa` (Tier 1) → `opa` (Tier 3b) → `confidence` (Tier 2) → Phase-1 domain tiers (`consensus` Tier 5, opt-in `causal`) → jurisdiction tiers (`fria`, `EU_ECB` only; see [FRIA Tier](#fria-tier--eu_ecb-only-phase-1-after-causal)). Because every STPA finding and every undecided OPA verdict is `HARD`, `confidence` only ever runs over a clean STPA check and a decided OPA verdict. Evaluation stops immediately at the first `ViolationKind.HARD` violation.
 2. **Phase 2 — Gated by `phase2_mode(profile, phase1_kinds)`:**
    - **SKIP** if Phase 1 produced any `HARD` finding: the request is refused and no barrier is consulted.
    - **PREVIEW** if Phase 1 produced any other finding (e.g. an OPA `MANUAL_REVIEW` that parks the trade for a human, or a `NARROWABLE` finding), or under `Profile.DRY_RUN` (`SymbolicGovernor.verify()` / `validate_action()`): `_preview_mutating()` calls each mutating stage's side-effect-free `preview()` and never `commit()`. It continues past non-`HARD` findings and stops at the first `HARD` one. The result is recorded as `PipelineResult.barrier_preview` (`PASS` / `FAIL`) plus `preview_violations`, surfaced in the verdict meta and in the DeferToken `opa_input_snapshot` so the reviewer sees every barrier breach before approving. A `HARD` preview finding (e.g. a CBF or dose barrier) denies before any human is asked.
@@ -156,7 +156,7 @@ In `src/gateway/governance/governor/pipeline.py`, `run_pipeline()` separates rea
 
 ### FRIA Tier — EU_ECB only (phase 1, after `causal`)
 
-The EU AI Act Art. 27 Fundamental Rights Impact Assessment is the `fria` tier ([`FriaTier`](../../src/gateway/governance/jurisdiction/eu_ai_act/fria_tier.py), phase 1, order 7). It is not a domain tier and not part of the universal 8-tier table above: `assemble_governor()` ([`governor/assembly.py`](../../src/gateway/governance/governor/assembly.py)) resolves a `JurisdictionContribution` from `ControlRegistry().active_region` via the `JURISDICTIONS` table ([`jurisdiction/registry.py`](../../src/gateway/governance/jurisdiction/registry.py)). `US_FED` and `APAC_MAS` contribute nothing; `EU_ECB` contributes the `fria` tier, which then runs right after `causal`. Jurisdiction tiers must be phase 1 and must declare `revalidated_after_approval` (`JurisdictionContribution` refuses one that does not), because the provider's determination can be revoked, and the artefact can expire, while a human reviews a held request. `fria` therefore also re-runs under POST_HITL, before an approved request is sealed; `proof/model.py` covers it in the `JURISDICTION_TIERS` sub-proof (`post_hitl_rechecks_jurisdiction`). It claims every action by default. Model confidence plays no part in it.
+The EU AI Act Art. 27 Fundamental Rights Impact Assessment is the `fria` tier ([`FriaTier`](../../src/gateway/governance/jurisdiction/eu_ai_act/fria_tier.py), phase 1, order 7). It is not a domain tier and not part of the universal 7-tier table above: `assemble_governor()` ([`governor/assembly.py`](../../src/gateway/governance/governor/assembly.py)) resolves a `JurisdictionContribution` from `ControlRegistry().active_region` via the `JURISDICTIONS` table ([`jurisdiction/registry.py`](../../src/gateway/governance/jurisdiction/registry.py)). `US_FED` and `APAC_MAS` contribute nothing; `EU_ECB` contributes the `fria` tier, which then runs right after `causal`. Jurisdiction tiers must be phase 1 and must declare `revalidated_after_approval` (`JurisdictionContribution` refuses one that does not), because the provider's determination can be revoked, and the artefact can expire, while a human reviews a held request. `fria` therefore also re-runs under POST_HITL, before an approved request is sealed; `proof/model.py` covers it in the `JURISDICTION_TIERS` sub-proof (`post_hitl_rechecks_jurisdiction`). It claims every action by default. Model confidence plays no part in it.
 
 | Condition | Violation | Outcome |
 |-----------|-----------|---------|
@@ -206,13 +206,13 @@ risk_score = 1.0 − confidence
 
 ### Causal Marginal Risk Boundary — Tier 6
 
-The causal gatekeeper blocks a trade when the estimated marginal effect of `trade_amount` on `risk_score` pushes the predicted risk above the safety boundary:
+The causal gatekeeper blocks a trade when the estimated marginal causal effect of `trade_amount` on `risk_score` exceeds the safety boundary:
 
 ```
-(0.5 + β × amount / normalization_scale) > 0.95  →  LOCK (trade blocked)
+(β × amount / normalization_scale) > 0.45  →  LOCK (trade blocked)
 ```
 
-β is fitted per normalised unit of trade amount ($10,000 for finance), so the scale cancels; on the finance synthetic telemetry the boundary trips at about $9,144. A lock is a HARD violation (DENY) that no approval can override.
+β is fitted per normalised unit of trade amount ($10,000 for finance), so the scale cancels; on the finance synthetic telemetry the boundary trips at about $9,144 (`$9,143.93`). A lock is a HARD violation (DENY) that no approval can override.
 
 Additionally, the Placebo Treatment Refuter (50 simulations, treatment permuted row-wise) must confirm the world-model is trustworthy: if its result is missing, non-finite or has zero spread, or if the placebo still detects a significant effect (p < 0.05 **or** |effect| > 0.2 per normalised unit), the model is deemed unreliable and the trade is blocked.
 
@@ -387,7 +387,7 @@ The gateway-side `validate_action()` / `verify_seal()` pair is the single choke 
 
 1. **Start OPA Server:**
    ```bash
-   opa run -s deployment/system_authz.rego --addr :8181
+   opa run -s src/cage_finance/opa/trade_governance.rego --addr :8181
    ```
 2. **Install dependencies:**
    ```bash
@@ -446,11 +446,11 @@ All four phases of the NIST AI 600-1 implementation are now complete. The follow
 
 | Phase | Control | Manifest | Status |
 |-------|---------|----------|--------|
-| Phase 0 | §2.6 CBRN / Harmful Content | `lula-validation-ai600-cbrn.yaml` | 🔶 Stub (Cat-M: AO pre-approval required) |
-| Phase 1 | §2.1 Confabulation | `lula-validation-ai600-confabulation.yaml` | 🔶 Stub (requires Langfuse metric) |
-| Phase 2 | §2.2 Data Privacy | `lula-validation-ai600-data-privacy.yaml` | ✅ Active |
-| Phase 2 | §2.3 Prompt Injection | `lula-validation-ai600-prompt-injection.yaml` | 🔶 Stub |
-| Phase 3 | §2.5 Human-AI Configuration | `lula-validation-ai600-human-ai-config.yaml` | ✅ Active |
+| Phase 0 | §2.1 CBRN / Harmful Content | `lula-validation-ai600-cbrn.yaml` | 🔶 Stub (Cat-M: AO pre-approval required) |
+| Phase 1 | §2.2 Confabulation | `lula-validation-ai600-confabulation.yaml` | 🔶 Stub (requires Langfuse metric) |
+| Phase 2 | §2.4 Data Privacy | `lula-validation-ai600-data-privacy.yaml` | ✅ Active |
+| Phase 2 | §2.9 Prompt Injection | `lula-validation-ai600-prompt-injection.yaml` | 🔶 Stub |
+| Phase 3 | §2.7 Human-AI Configuration | `lula-validation-ai600-human-ai-config.yaml` | ✅ Active |
 
 ### Three-Region Compliance Matrix
 

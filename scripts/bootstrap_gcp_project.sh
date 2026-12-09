@@ -80,8 +80,9 @@ Options:
   --region=<region>       GCP region (default: us-central1)
   --bucket=<name>         Terraform state GCS bucket name (default: <project>-tfstate)
   --deployer-sa=<email>   Optional deployer service account email to grant
-                          roles/cloudkms.publicKeyViewer (PF10) and
-                          roles/networkconnectivity.consumerNetworkAdmin (EF7c)
+                          roles/cloudkms.publicKeyViewer (PF10),
+                          roles/networkconnectivity.consumerNetworkAdmin (EF7c),
+                          and non-prod Connect Gateway deployer roles (POAM-2026-307)
   --import-state          Import existing foundational GCP resources into Terraform
                           state (run after 'terraform init') (PF3 / PF8)
   --tf-dir=<path>         Path to GKE Terraform target directory
@@ -428,6 +429,20 @@ for ((i = 1; i < ${#REQUIRED_APIS[@]}; i += MAX_SERVICES_BATCH_SIZE)); do
   gcloud services enable "${api_batch[@]}" --project="$PROJECT_ID" --quiet
 done
 
+# POAM-2026-307: Fleet & Connect Gateway APIs widen project API surface and are
+# strictly non-prod only (same boundary as cage-live-verifier).
+if [[ "$ENV" != "prod" ]]; then
+  NONPROD_CONNECT_GATEWAY_APIS=(
+    "gkehub.googleapis.com"
+    "gkeconnect.googleapis.com"
+    "connectgateway.googleapis.com"
+  )
+  echo "🌐 [POAM-2026-307] Enabling ${#NONPROD_CONNECT_GATEWAY_APIS[@]} non-prod Connect Gateway APIs on '${PROJECT_ID}' (env=${ENV})..."
+  gcloud services enable "${NONPROD_CONNECT_GATEWAY_APIS[@]}" --project="$PROJECT_ID" --quiet
+else
+  echo "🔒 [POAM-2026-307] Skipping Connect Gateway/Fleet APIs in prod (env=${ENV})."
+fi
+
 # Retry newly enabled GCP API resource creations and IAM policy bindings so
 # global Service Usage / IAM propagation (~5-30s on brand-new projects) never
 # aborts Phase 0 with transient PERMISSION_DENIED or INVALID_ARGUMENT errors.
@@ -500,6 +515,9 @@ for p4sa_service in \
   "logging.googleapis.com"; do
   gcloud beta services identity create --service="$p4sa_service" --project="$PROJECT_ID" --quiet >/dev/null 2>&1 || true
 done
+if [[ "$ENV" != "prod" ]]; then
+  gcloud beta services identity create --service="gkehub.googleapis.com" --project="$PROJECT_ID" --quiet >/dev/null 2>&1 || true
+fi
 gcloud storage service-agent --project="$PROJECT_ID" --quiet >/dev/null 2>&1 || true
 gcloud logging settings describe --project="$PROJECT_ID" --quiet >/dev/null 2>&1 || true
 
@@ -674,6 +692,17 @@ if [[ -n "$DEPLOYER_SA" ]]; then
     --role="roles/networkconnectivity.consumerNetworkAdmin" \
     --condition=None \
     --quiet >/dev/null
+
+  if [[ "$ENV" != "prod" ]]; then
+    for cg_role in "roles/gkehub.gatewayAdmin" "roles/gkehub.viewer"; do
+      echo "🔑 [POAM-2026-307] Granting ${cg_role} to non-prod deployer SA '${DEPLOYER_SA}'..."
+      retry_gcloud_iam gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+        --member="serviceAccount:${DEPLOYER_SA}" \
+        --role="$cg_role" \
+        --condition=None \
+        --quiet >/dev/null
+    done
+  fi
 fi
 
 echo "✅ GCP project '${PROJECT_ID}' bootstrap complete (env=${ENV}, region=${REGION}, state_bucket=gs://${STATE_BUCKET})."

@@ -391,13 +391,20 @@ async def _step4_alert_on_critical_fail(
         return False, []
 
     notifier = create_notifier()
-    await notifier.send_critical_alert(critical_fails, audit_id)
+    delivered = (await notifier.send_critical_alert(critical_fails, audit_id)) is True
 
     alert_targets = [f.control_id for f in critical_fails]
-    logger.info(
-        "[audit_workflow] Critical alert sent for: %s", ", ".join(alert_targets)
-    )
-    return True, alert_targets
+    if delivered:
+        logger.info(
+            "[audit_workflow] Critical alert delivered for: %s",
+            ", ".join(alert_targets),
+        )
+    else:
+        logger.error(
+            "[audit_workflow] Critical alert NOT delivered externally for: %s",
+            ", ".join(alert_targets),
+        )
+    return delivered, alert_targets
 
 
 # ---------------------------------------------------------------------------
@@ -626,13 +633,15 @@ async def _step5_one_control(
 
     # Deliver notification
     notifier = create_notifier()
-    await notifier.send_remediation_followup(
-        control_id=control_id,
-        audit_id=audit_id,
-        model_name=model_name,
-        remediation_text=remediation_text,
-        trace_ids=trace_ids_sampled,
-    )
+    remediation_delivered = (
+        await notifier.send_remediation_followup(
+            control_id=control_id,
+            audit_id=audit_id,
+            model_name=model_name,
+            remediation_text=remediation_text,
+            trace_ids=trace_ids_sampled,
+        )
+    ) is True
 
     # Log advisory to compliance Langfuse (non-fatal)
     # C-09: Use correct Langfuse SDK v2 API — propagate_attributes and
@@ -706,7 +715,7 @@ async def _step5_one_control(
 
     return {
         "control_id": control_id,
-        "remediation_sent": True,
+        "remediation_sent": remediation_delivered,
         "remediation_text": remediation_text,
         "advisor_error": None,
         "trace_ids_sampled": trace_ids_sampled,
@@ -927,7 +936,7 @@ async def run_audit_workflow(oscal_yaml: str, audit_id: str) -> dict:
                 "[audit_workflow] Context chain persistence failed (non-fatal): %s", exc
             )
 
-    # Publish CONTEXT_CHAIN_SEALED SSE event so KernelDashboard can show chain status
+    # Publish CONTEXT_CHAIN_SEALED SSE event for downstream compliance subscribers
     try:
         await event_bus.publish(
             {
@@ -953,8 +962,7 @@ async def run_audit_workflow(oscal_yaml: str, audit_id: str) -> dict:
     ingested = await _step3_ingest_to_langfuse(findings, audit_id, artifact_key)
 
     # Step 3b — publish AUDIT_FINDING events to connected SSE clients (non-fatal).
-    # Each finding becomes one governance-event frame so the agentsight-ui
-    # KernelDashboard can display real-time audit results without polling.
+    # Each finding becomes one governance-event frame for SSE subscribers.
     now_utc = datetime.now(tz=timezone.utc).isoformat()
     try:
         for finding in findings:
@@ -1003,7 +1011,7 @@ async def run_audit_workflow(oscal_yaml: str, audit_id: str) -> dict:
     alerted, alert_targets = await _step4_alert_on_critical_fail(findings, audit_id)
 
     # Step 4b — publish GOVERNANCE_VIOLATION events for critical FAIL findings (non-fatal).
-    # These trigger the security alert modal in KernelDashboard.tsx.
+    # Subscribers receive high-severity governance alert frames over /v1/events/stream.
     if alerted and alert_targets:
         try:
             for control_id in alert_targets:

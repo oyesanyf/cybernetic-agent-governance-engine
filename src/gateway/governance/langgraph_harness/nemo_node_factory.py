@@ -234,46 +234,242 @@ def get_nemo_rails():  # type: ignore[no-untyped-def]
 # ---------------------------------------------------------------------------
 
 
-def _default_user_message_extractor(state: StateDict) -> str:
-    """Extract the most recent user message text from ``state["messages"]``.
+def _extract_content_value_text(content: Any) -> str:
+    """Extract scannable text from string, list-of-parts, or structured message content."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str) and item:
+                parts.append(item)
+            elif isinstance(item, dict):
+                for key in ("text", "input_text", "refusal"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val:
+                        parts.append(val)
+        return " ".join(parts)
+    return str(content)
 
-    Handles ``BaseMessage`` objects, raw dicts, and tuples defensively.
+
+def _extract_single_message_scannable_text(msg: Any) -> str:
+    """Extract scannable text across content, tool_calls, function_call, and reasoning."""
+    fragments: list[str] = []
+    if isinstance(msg, tuple) and len(msg) >= 2:
+        text = _extract_content_value_text(msg[1])
+        return text
+
+    if isinstance(msg, dict):
+        for key in ("content", "reasoning_content", "reasoning", "refusal", "name"):
+            val = _extract_content_value_text(msg.get(key))
+            if val:
+                fragments.append(val)
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                if isinstance(tc, dict):
+                    fn = (
+                        tc.get("function")
+                        if isinstance(tc.get("function"), dict)
+                        else tc
+                    )
+                    if isinstance(fn, dict):
+                        for fn_key in ("name", "arguments", "args"):
+                            fn_val = fn.get(fn_key)
+                            if isinstance(fn_val, str) and fn_val:
+                                fragments.append(fn_val)
+                            elif fn_val is not None and not isinstance(fn_val, str):
+                                fragments.append(str(fn_val))
+        fn_call = msg.get("function_call")
+        if isinstance(fn_call, dict):
+            for fn_key in ("name", "arguments"):
+                fn_val = fn_call.get(fn_key)
+                if isinstance(fn_val, str) and fn_val:
+                    fragments.append(fn_val)
+                elif fn_val is not None and not isinstance(fn_val, str):
+                    fragments.append(str(fn_val))
+        elif isinstance(fn_call, str) and fn_call:
+            fragments.append(fn_call)
+        return " ".join(fragments)
+
+    if hasattr(msg, "content"):
+        content_text = _extract_content_value_text(getattr(msg, "content", None))
+        if content_text:
+            fragments.append(content_text)
+        for tc in getattr(msg, "tool_calls", None) or []:
+            if isinstance(tc, dict):
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                if isinstance(fn, dict):
+                    for fn_key in ("name", "arguments", "args"):
+                        fn_val = fn.get(fn_key)
+                        if isinstance(fn_val, str) and fn_val:
+                            fragments.append(fn_val)
+                        elif fn_val is not None and not isinstance(fn_val, str):
+                            fragments.append(str(fn_val))
+        extra = getattr(msg, "additional_kwargs", None)
+        if isinstance(extra, dict):
+            for key in ("reasoning_content", "reasoning", "refusal"):
+                val = _extract_content_value_text(extra.get(key))
+                if val:
+                    fragments.append(val)
+            fn_call = extra.get("function_call")
+            if isinstance(fn_call, dict):
+                for fn_key in ("name", "arguments"):
+                    fn_val = fn_call.get(fn_key)
+                    if isinstance(fn_val, str) and fn_val:
+                        fragments.append(fn_val)
+                    elif fn_val is not None and not isinstance(fn_val, str):
+                        fragments.append(str(fn_val))
+            elif isinstance(fn_call, str) and fn_call:
+                fragments.append(fn_call)
+        return " ".join(fragments)
+
+    return "" if msg is None else str(msg)
+
+
+def _extract_prior_messages_scannable_text(state: StateDict) -> str:
+    """Collect scannable text across prior turns ``state["messages"][:-1]``."""
+    messages = state.get("messages", [])
+    if not isinstance(messages, list) or len(messages) <= 1:
+        return ""
+    parts = [
+        text
+        for msg in messages[:-1]
+        if (text := _extract_single_message_scannable_text(msg))
+    ]
+    return " ".join(parts)
+
+
+def _default_user_message_extractor(state: StateDict) -> str:
+    """Extract the most recent message text from ``state["messages"]``.
+
+    Handles ``BaseMessage`` objects, raw dicts, and tuples defensively without
+    coercing ``content=None`` into the string ``"None"``.
     """
     messages = state.get("messages", [])
     if not messages:
         return ""
-    last_msg = messages[-1]
+    return _extract_single_message_scannable_text(messages[-1])
+
+
+_PRESERVED_TOOL_CALL_KEYS = frozenset({"id", "type"})
+
+
+def _extract_raw_ai_content(last_msg: Any) -> str:
+    """Return the raw text content component of the last AI message without tool_calls."""
+    if last_msg is None:
+        return ""
     if hasattr(last_msg, "content"):
-        return str(last_msg.content)
+        return _extract_content_value_text(getattr(last_msg, "content", ""))
     if isinstance(last_msg, dict):
-        return str(last_msg.get("content", ""))
+        return _extract_content_value_text(last_msg.get("content", ""))
     if isinstance(last_msg, tuple) and len(last_msg) >= 2:
-        return str(last_msg[1])
+        return _extract_content_value_text(last_msg[1])
     return str(last_msg)
 
 
-def _default_ai_message_extractor(state: StateDict) -> tuple[str, bool]:
-    """Extract the last AI/assistant message content from ``state["messages"]``.
+def _extract_structured_ai_fields(
+    last_msg: Any,
+) -> tuple[list[Any] | None, dict[str, Any] | None, Any]:
+    """Return ``(tool_calls, additional_kwargs, dict_function_call)`` if present."""
+    if last_msg is None:
+        return None, None, None
+    if isinstance(last_msg, dict):
+        raw_tcs = last_msg.get("tool_calls")
+        tool_calls = list(raw_tcs) if isinstance(raw_tcs, list) and raw_tcs else None
+        raw_extra = last_msg.get("additional_kwargs")
+        extra = dict(raw_extra) if isinstance(raw_extra, dict) and raw_extra else None
+        fn_call = last_msg.get("function_call")
+        return tool_calls, extra, fn_call
+    raw_tcs = getattr(last_msg, "tool_calls", None)
+    tool_calls = list(raw_tcs) if isinstance(raw_tcs, list) and raw_tcs else None
+    raw_extra = getattr(last_msg, "additional_kwargs", None)
+    extra = dict(raw_extra) if isinstance(raw_extra, dict) and raw_extra else None
+    return tool_calls, extra, None
 
-    Returns ``(content, found)``.
+
+def _sanitize_structured_value(
+    value: Any, entities: list[str], *, preserve_keys: frozenset[str] = frozenset()
+) -> Any:
+    """Recursively run deterministic Presidio + regex PII redaction on structured payloads."""
+    if isinstance(value, str):
+        redacted, found = _redact_pii(value)
+        entities.extend(found)
+        return scrub_pii(redacted)
+    if isinstance(value, list):
+        return [
+            _sanitize_structured_value(item, entities, preserve_keys=preserve_keys)
+            for item in value
+        ]
+    if isinstance(value, dict):
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            if k in preserve_keys:
+                out[k] = v
+            else:
+                out[k] = _sanitize_structured_value(v, entities)
+        return out
+    return value
+
+
+def _sanitize_structured_payloads(
+    tool_calls: list[Any] | None,
+    additional_kwargs: dict[str, Any] | None,
+    dict_fn_call: Any,
+) -> tuple[list[Any] | None, dict[str, Any] | None, Any, list[str]]:
+    """Sanitize structured AI turn fields via ``_redact_pii`` + ``scrub_pii``."""
+    entities: list[str] = []
+    sanitized_tcs = (
+        [
+            _sanitize_structured_value(
+                tc, entities, preserve_keys=_PRESERVED_TOOL_CALL_KEYS
+            )
+            for tc in tool_calls
+        ]
+        if tool_calls
+        else None
+    )
+    sanitized_extra: dict[str, Any] | None = None
+    if additional_kwargs:
+        sanitized_extra = dict(additional_kwargs)
+        for key in (
+            "tool_calls",
+            "function_call",
+            "reasoning_content",
+            "reasoning",
+            "refusal",
+        ):
+            if key in sanitized_extra:
+                sanitized_extra[key] = _sanitize_structured_value(
+                    sanitized_extra[key],
+                    entities,
+                    preserve_keys=_PRESERVED_TOOL_CALL_KEYS
+                    if key == "tool_calls"
+                    else frozenset(),
+                )
+    sanitized_fn = (
+        _sanitize_structured_value(dict_fn_call, entities)
+        if dict_fn_call is not None
+        else None
+    )
+    return sanitized_tcs, sanitized_extra, sanitized_fn, entities
+
+
+def _default_ai_message_extractor(state: StateDict) -> tuple[str, bool]:
+    """Extract scannable text from the last AI/assistant message in ``state["messages"]``.
+
+    Covers ``content``, ``tool_calls``, ``function_call``, and reasoning fields so
+    tool-calls-only turns never appear empty to the output rail.
+
+    Returns ``(text, found)``.
     """
     messages = state.get("messages", [])
     if not messages:
         return "", False
     last_msg = messages[-1]
-    try:
-        from langchain_core.messages import BaseMessage as _LCBaseMessage
-
-        if isinstance(last_msg, _LCBaseMessage):
-            return str(last_msg.content), True
-    except ImportError:
-        if hasattr(last_msg, "content"):
-            return str(last_msg.content), True
-    if isinstance(last_msg, dict):
-        return str(last_msg.get("content", "")), True
-    if isinstance(last_msg, tuple) and len(last_msg) >= 2:
-        return str(last_msg[1]), True
-    return str(last_msg), True
+    return _extract_single_message_scannable_text(last_msg), True
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +539,7 @@ def create_nemo_guardrail_node(config: NemoNodeConfig | None = None) -> Callable
             span.set_attribute("nemo.input_rail.input_length", len(user_input))
 
             original_input = user_input
+            prior_text = _extract_prior_messages_scannable_text(state)
             try:
                 # --- Step 1: Input-side PII scan (runs BEFORE get_nemo_rails) ---
                 # Scan the input for PII BEFORE it reaches any LLM or rail.
@@ -353,6 +550,8 @@ def create_nemo_guardrail_node(config: NemoNodeConfig | None = None) -> Callable
                     user_input, entity_types = await asyncio.to_thread(
                         _redact_pii, user_input
                     )
+                    if prior_text:
+                        prior_text, _ = await asyncio.to_thread(_redact_pii, prior_text)
                     span.set_attribute("input.pii_redacted", bool(entity_types))
                     if entity_types:
                         logger.warning(
@@ -381,7 +580,10 @@ def create_nemo_guardrail_node(config: NemoNodeConfig | None = None) -> Callable
                     )
 
                 # --- Step 2: Deterministic Aho-Corasick fast-path (runs BEFORE get_nemo_rails) ---
-                if ac_keyword_scan(user_input):
+                combined_scan_text = (
+                    f"{prior_text} {user_input}".strip() if prior_text else user_input
+                )
+                if ac_keyword_scan(combined_scan_text):
                     reason = "STPA Violation UCA-7: Request contains systemic bypass attempt."
                     logger.warning(
                         "nemo_guardrail_node: input BLOCKED by deterministic Aho-Corasick fast-path — reason: %s",
@@ -401,7 +603,7 @@ def create_nemo_guardrail_node(config: NemoNodeConfig | None = None) -> Callable
                 if nemo_rails_enabled():
                     rails = get_nemo_rails()
                     is_safe, reason, deterministic = await validate_with_nemo(
-                        user_input, rails
+                        combined_scan_text, rails
                     )
                 else:
                     is_safe, reason, deterministic = True, "", True
@@ -487,14 +689,50 @@ def create_nemo_output_rail_node(config: NemoNodeConfig | None = None) -> Callab
         with tracer.start_as_current_span("nemo.output_rail") as span:
             span.set_attribute(OBSERVATION_TYPE, "span")
 
+            messages = state.get("messages", [])
+            last_msg = messages[-1] if messages else None
             output_text, found = _default_ai_message_extractor(state)
+            raw_content_text = _extract_raw_ai_content(last_msg) if found else ""
+            (
+                raw_tool_calls,
+                raw_additional_kwargs,
+                raw_dict_fn_call,
+            ) = _extract_structured_ai_fields(last_msg)
+            has_structured_payload = bool(raw_tool_calls) or (
+                raw_dict_fn_call is not None
+                or (
+                    isinstance(raw_additional_kwargs, dict)
+                    and any(
+                        raw_additional_kwargs.get(k) is not None
+                        for k in (
+                            "tool_calls",
+                            "function_call",
+                            "reasoning_content",
+                            "reasoning",
+                            "refusal",
+                        )
+                    )
+                )
+            )
 
-            if not found or not output_text.strip():
+            if not found or (not output_text.strip() and not has_structured_payload):
                 logger.warning(
                     "nemo_output_rail_node: no AI message found in state — nothing to screen"
                 )
                 span.set_attribute("nemo.output_rail.skipped", True)
                 return {cfg.output_rail_applied_key: True}
+
+            if has_structured_payload and not output_text.strip():
+                import json
+
+                output_text = json.dumps(
+                    {
+                        "tool_calls": raw_tool_calls,
+                        "additional_kwargs": raw_additional_kwargs,
+                        "function_call": raw_dict_fn_call,
+                    },
+                    default=str,
+                )
 
             span.set_attribute("nemo.output_rail.input_length", len(output_text))
 
@@ -502,12 +740,82 @@ def create_nemo_output_rail_node(config: NemoNodeConfig | None = None) -> Callab
             rails: Any = None
             mask_failed = False
             nemo_active = False
+            sanitized_tcs: list[Any] | None = None
+            sanitized_extra: dict[str, Any] | None = raw_additional_kwargs
+            sanitized_fn: Any = None
+            masked_content = raw_content_text
+            semantic_target = output_text
             try:
-                presidio_text, output_entities = await asyncio.to_thread(
-                    _redact_pii, output_text
-                )
-                span.set_attribute("output.pii_entity_types", str(output_entities))
-                scrubbed_text = scrub_pii(presidio_text)
+                all_entities: list[str] = []
+                if raw_content_text:
+                    presidio_content, content_entities = await asyncio.to_thread(
+                        _redact_pii, raw_content_text
+                    )
+                    all_entities.extend(content_entities)
+                    scrubbed_content = scrub_pii(presidio_content)
+                else:
+                    scrubbed_content = ""
+
+                if has_structured_payload:
+                    (
+                        sanitized_tcs,
+                        sanitized_extra,
+                        sanitized_fn,
+                        struct_entities,
+                    ) = await asyncio.to_thread(
+                        _sanitize_structured_payloads,
+                        raw_tool_calls,
+                        raw_additional_kwargs,
+                        raw_dict_fn_call,
+                    )
+                    all_entities.extend(struct_entities)
+                    struct_parts: list[str] = []
+                    if sanitized_tcs:
+                        struct_parts.append(
+                            _extract_single_message_scannable_text(
+                                {"tool_calls": sanitized_tcs}
+                            )
+                        )
+                    if sanitized_fn is not None:
+                        struct_parts.append(
+                            _extract_single_message_scannable_text(
+                                {"function_call": sanitized_fn}
+                            )
+                        )
+                    if sanitized_extra:
+                        for extra_key in ("reasoning_content", "reasoning", "refusal"):
+                            if sanitized_extra.get(extra_key):
+                                struct_parts.append(
+                                    _extract_content_value_text(
+                                        sanitized_extra[extra_key]
+                                    )
+                                )
+                        if sanitized_extra.get("tool_calls"):
+                            struct_parts.append(
+                                _extract_single_message_scannable_text(
+                                    {"tool_calls": sanitized_extra["tool_calls"]}
+                                )
+                            )
+                        if sanitized_extra.get("function_call") is not None:
+                            struct_parts.append(
+                                _extract_single_message_scannable_text(
+                                    {"function_call": sanitized_extra["function_call"]}
+                                )
+                            )
+                    scrubbed_combined = " ".join(
+                        p
+                        for p in [
+                            scrubbed_content,
+                            *(p for p in struct_parts if p),
+                        ]
+                        if p
+                    )
+                    if not scrubbed_combined.strip():
+                        scrubbed_combined = scrub_pii(output_text)
+                else:
+                    scrubbed_combined = scrubbed_content
+
+                span.set_attribute("output.pii_entity_types", str(all_entities))
                 nemo_active = nemo_rails_enabled()
                 if nemo_active:
                     span.set_attribute("nemo.output_rail.pii_mask_call", 1)
@@ -518,14 +826,44 @@ def create_nemo_output_rail_node(config: NemoNodeConfig | None = None) -> Callab
                         "combine_into_single_colang_flow",
                     )
                     rails = get_nemo_rails()
-                    masked_text = await verify_and_mask_output(rails, scrubbed_text)
+                    if scrubbed_content:
+                        masked_content = await verify_and_mask_output(
+                            rails, scrubbed_content
+                        )
+                        if has_structured_payload:
+                            semantic_target = " ".join(
+                                p
+                                for p in [
+                                    masked_content,
+                                    scrubbed_combined[len(scrubbed_content) :].strip(),
+                                ]
+                                if p
+                            )
+                        else:
+                            semantic_target = masked_content
+                    else:
+                        # Tool-only turn: invoke verify_and_mask_output on combined scrubbed payload
+                        # so fail-closed NeMo output rails still validate the turn without
+                        # injecting tool args into message.content.
+                        semantic_target = await verify_and_mask_output(
+                            rails, scrubbed_combined
+                        )
+                        masked_content = ""
                 else:
                     span.set_attribute("nemo.output_rail.pii_mask_call", 0)
                     span.set_attribute("nemo.output_rail.semantic_validate_call", 0)
                     span.set_attribute("nemo.output_rail.total_llm_calls", 0)
-                    masked_text = scrubbed_text
+                    masked_content = scrubbed_content
+                    semantic_target = scrubbed_combined
+
                 span.set_attribute(
-                    "nemo.output_rail.masked", masked_text != output_text
+                    "nemo.output_rail.masked",
+                    (
+                        masked_content != raw_content_text
+                        or sanitized_tcs != raw_tool_calls
+                        or sanitized_extra != raw_additional_kwargs
+                        or sanitized_fn != raw_dict_fn_call
+                    ),
                 )
             except Exception as exc:
                 logger.error(
@@ -535,16 +873,18 @@ def create_nemo_output_rail_node(config: NemoNodeConfig | None = None) -> Callab
                 span.record_exception(exc)
                 span.set_status(trace.Status(trace.StatusCode.ERROR, str(exc)))
                 masked_text = cfg.output_blocked_sentinel
+                masked_content = masked_text
                 mask_failed = True
 
             # --- Step 2: Optional NeMo semantic safety validation ---
             # Run validate_output_semantics() on the PII-masked text when NeMo
             # rails are enabled and fail closed on any error or unsafe verdict.
-            final_text = masked_text
+            final_text = masked_content
+            semantic_blocked = False
             if not mask_failed and nemo_active:
                 try:
                     sem_safe, sem_reason = await validate_output_semantics(
-                        rails, masked_text
+                        rails, semantic_target
                     )
                     span.set_attribute("output.semantic_validated", True)
                     span.set_attribute("output.semantic_safe", sem_safe)
@@ -555,6 +895,7 @@ def create_nemo_output_rail_node(config: NemoNodeConfig | None = None) -> Callab
                         )
                         span.set_attribute("output.semantic_blocked", True)
                         final_text = cfg.output_blocked_sentinel
+                        semantic_blocked = True
                     else:
                         logger.debug(
                             "nemo_output_rail_node: semantic validation PASSED"
@@ -568,26 +909,61 @@ def create_nemo_output_rail_node(config: NemoNodeConfig | None = None) -> Callab
                     span.set_attribute("output.semantic_validated", False)
                     span.set_attribute("output.semantic_blocked", True)
                     final_text = cfg.output_blocked_sentinel
+                    semantic_blocked = True
 
-            # Write the final text back.  add_messages reducer replaces an
+            blocked = mask_failed or semantic_blocked
+            final_tool_calls = (
+                ([] if raw_tool_calls is not None else None)
+                if blocked
+                else sanitized_tcs
+            )
+            final_extra = None if blocked else sanitized_extra
+            final_fn = None if blocked else sanitized_fn
+
+            # Write the final message back.  add_messages reducer replaces an
             # existing message when the returned message carries the same id.
-            messages = state.get("messages", [])
-            last_msg = messages[-1] if messages else None
-
-            try:
-                from langchain_core.messages import (
-                    AIMessage as _LCAIMessage,
-                )
-                from langchain_core.messages import (
-                    BaseMessage as _LCBaseMessage,
-                )
-
-                if isinstance(last_msg, _LCBaseMessage) and last_msg.id:
-                    replacement = _LCAIMessage(content=final_text, id=last_msg.id)
+            if isinstance(last_msg, dict):
+                replacement_dict: dict[str, Any] = {
+                    **last_msg,
+                    "role": last_msg.get("role", "assistant"),
+                    "content": final_text,
+                }
+                if final_tool_calls is not None:
+                    replacement_dict["tool_calls"] = final_tool_calls
                 else:
-                    replacement = _LCAIMessage(content=final_text)
-            except ImportError:
-                replacement = {"role": "assistant", "content": final_text}  # type: ignore[assignment]
+                    replacement_dict.pop("tool_calls", None)
+                if final_extra is not None:
+                    replacement_dict["additional_kwargs"] = final_extra
+                else:
+                    replacement_dict.pop("additional_kwargs", None)
+                if final_fn is not None:
+                    replacement_dict["function_call"] = final_fn
+                else:
+                    replacement_dict.pop("function_call", None)
+                replacement: Any = replacement_dict
+            else:
+                try:
+                    from langchain_core.messages import (
+                        AIMessage as _LCAIMessage,
+                    )
+                    from langchain_core.messages import (
+                        BaseMessage as _LCBaseMessage,
+                    )
+
+                    ai_kwargs: dict[str, Any] = {"content": final_text}
+                    if isinstance(last_msg, _LCBaseMessage) and last_msg.id:
+                        ai_kwargs["id"] = last_msg.id
+                    if final_tool_calls is not None:
+                        ai_kwargs["tool_calls"] = final_tool_calls
+                    if final_extra is not None:
+                        ai_kwargs["additional_kwargs"] = final_extra
+                    replacement = _LCAIMessage(**ai_kwargs)
+                except ImportError:
+                    replacement = {"role": "assistant", "content": final_text}
+                    if final_tool_calls is not None:
+                        replacement["tool_calls"] = final_tool_calls
+                    if final_extra is not None:
+                        replacement["additional_kwargs"] = final_extra
 
             logger.info("nemo_output_rail_node: output rail applied")
             return {

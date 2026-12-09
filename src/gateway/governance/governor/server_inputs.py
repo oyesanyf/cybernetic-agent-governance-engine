@@ -48,9 +48,13 @@ from contextvars import ContextVar
 from types import MappingProxyType
 from typing import Any
 
-from src.gateway.governance.contracts import ServerInputResolver
+from src.gateway.governance.contracts import (
+    ServerInputResolver,
+    ServerInputUnavailableError,
+)
 from src.gateway.governance.env_posture import is_enforcing
 from src.gateway.governance.prompt_injection_detector import detect_prompt_injection
+from src.gateway.governance.refusal_projection import SERVER_INPUT_INFRA_ERRORS_KEY
 from src.gateway.governance.text_filter import ac_keyword_scan
 
 logger = logging.getLogger(__name__)
@@ -60,7 +64,13 @@ RESOLVE_TIMEOUT_S: float = 5.0
 
 #: Kernel-owned server-bound keys stripped unconditionally from caller params.
 KERNEL_SERVER_INPUT_KEYS: frozenset[str] = frozenset(
-    {"approval_token", "semantic_score", "prompt_injection_verified"}
+    {
+        "actor",
+        "approval_token",
+        "semantic_score",
+        "prompt_injection_verified",
+        SERVER_INPUT_INFRA_ERRORS_KEY,
+    }
 )
 
 #: Core STPA actions whose server-bound parameters are resolved by the kernel.
@@ -140,13 +150,17 @@ def strip_untrusted_shadow_params(
 
 
 def _iter_scannable_strings(value: Any) -> Iterator[str]:
-    """Yield string leaves from nested request parameter structures."""
+    """Yield every caller string in nested params: string leaves and mapping keys.
+
+    Nothing is skipped by key name. Only top-level kernel keys are stripped
+    from the params, so a nested key named like one is ordinary caller data.
+    """
     if isinstance(value, str):
         yield value
     elif isinstance(value, Mapping):
         for k, v in value.items():
-            if isinstance(k, str) and k in KERNEL_SERVER_INPUT_KEYS:
-                continue
+            if isinstance(k, str):
+                yield k
             yield from _iter_scannable_strings(v)
     elif isinstance(value, (list, tuple, set, frozenset)):
         for item in value:
@@ -264,6 +278,19 @@ async def bind_server_inputs(
             resolved = await asyncio.wait_for(
                 resolver.resolve(MappingProxyType(dict(bound))), RESOLVE_TIMEOUT_S
             )
+        except ServerInputUnavailableError as exc:
+            logger.error(
+                "server inputs: authoritative source unavailable for %s (%s/%s): %s",
+                action,
+                exc.dependency,
+                exc.failure_code,
+                exc,
+            )
+            if raw_injection_detected:
+                bound["semantic_score"] = raw_injection_score
+                bound["prompt_injection_verified"] = False
+                return bound
+            raise
         except Exception as exc:
             logger.error(
                 "server inputs: resolver for %s failed (%s: %s); owned keys stay unset",
@@ -318,6 +345,7 @@ __all__ = [
     "KERNEL_SERVER_INPUT_ACTIONS",
     "KERNEL_SERVER_INPUT_KEYS",
     "RESOLVE_TIMEOUT_S",
+    "SERVER_INPUT_INFRA_ERRORS_KEY",
     "PromptInjectionInputResolver",
     "WriteDbApprovalInputResolver",
     "bind_server_inputs",

@@ -109,6 +109,7 @@ def _mint_oidc_jwt(
     kid: str = "hitl-kid-1",
     issuer: str = "https://idp.cage.example",
     audience: str = "cage-compliance-bridge",
+    email: str | None = None,
     exp_offset_s: int = 300,
     extra_headers: dict[str, Any] | None = None,
 ) -> str:
@@ -116,15 +117,18 @@ def _mint_oidc_jwt(
     headers: dict[str, Any] = {"kid": kid}
     if extra_headers:
         headers.update(extra_headers)
+    claims: dict[str, Any] = {
+        "sub": sub,
+        "iss": issuer,
+        "aud": audience,
+        "iat": now - 5,
+        "nbf": now - 5,
+        "exp": now + exp_offset_s,
+    }
+    if email is not None:
+        claims["email"] = email
     return pyjwt.encode(
-        {
-            "sub": sub,
-            "iss": issuer,
-            "aud": audience,
-            "iat": now - 5,
-            "nbf": now - 5,
-            "exp": now + exp_offset_s,
-        },
+        claims,
         priv_key,
         algorithm="ES256",
         headers=headers,
@@ -141,6 +145,8 @@ class TestHitlWorkloadRefusalAndPosture:
             "principal://agents.global.org-123.system.id.goog/resources/agents/a1",
             "governed-financial-advisor.governance-stack.serviceaccount.identity.linkerd.cluster.local",
             "compliance-bridge.governance-stack.svc.cluster.local",
+            "cage-deployer@proj-123.iam.gserviceaccount.com",
+            "123456789012-compute@developer.gserviceaccount.com",
         ],
     )
     def test_is_workload_identity_detects_machine_principals(self, urn: str) -> None:
@@ -214,11 +220,67 @@ class TestHitlWorkloadRefusalAndPosture:
         )
         monkeypatch.setattr(bridge_main, "_get_defer_queue_cls", lambda: DeferQueue)
 
+        from cryptography.hazmat.primitives import hashes, serialization
+
+        webauthn_priv = ec.generate_private_key(ec.SECP256R1())
+        webauthn_pub_pem = (
+            webauthn_priv.public_key()
+            .public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            .decode("utf-8")
+        )
+        cred_id = "Y3JlZC1hbGljZS1zdGFnaW5n"
+        rp_id = "console.cage.example"
+        origin = "https://console.cage.example"
+        monkeypatch.setenv("CAGE_WEBAUTHN_RP_ID", rp_id)
+        monkeypatch.setenv("CAGE_WEBAUTHN_ALLOWED_ORIGINS", origin)
+        monkeypatch.setenv(
+            "CAGE_WEBAUTHN_CREDENTIALS_JSON",
+            json.dumps(
+                {
+                    "credentials": [
+                        {
+                            "credential_id": cred_id,
+                            "operator_urn": human_principal.operator_urn,
+                            "alg": "ES256",
+                            "public_key_pem": webauthn_pub_pem,
+                        }
+                    ]
+                }
+            ),
+        )
+        auth_data_bytes = (
+            hashlib.sha256(rp_id.encode("utf-8")).digest()
+            + b"\x05"
+            + (1).to_bytes(4, "big")
+        )
+        auth_data_b64 = (
+            base64.urlsafe_b64encode(auth_data_bytes).rstrip(b"=").decode("ascii")
+        )
+        cdj_raw = base64.urlsafe_b64decode(
+            client_data_json + "=" * (-len(client_data_json) % 4)
+        )
+        sig_mismatch = (
+            base64.urlsafe_b64encode(
+                webauthn_priv.sign(
+                    auth_data_bytes + hashlib.sha256(cdj_raw).digest(),
+                    ec.ECDSA(hashes.SHA256()),
+                )
+            )
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+
         with pytest.raises(HTTPException) as mismatch_exc:
             await defer_escalate(
                 defer_id="defer-enforcing-1",
                 body=DeferEscalateRequest(
+                    credential_id=cred_id,
                     client_data_json=client_data_json,
+                    authenticator_data=auth_data_b64,
+                    signature=sig_mismatch,
                     challenge_binding=wrong_binding,
                 ),
                 operator=human_principal,
@@ -227,8 +289,21 @@ class TestHitlWorkloadRefusalAndPosture:
         assert isinstance(mismatch_exc.value.detail, dict)
         assert mismatch_exc.value.detail["error"] == "APPROVAL_VALIDATION_FAILED"
 
-        # 3. Valid WebAuthn binding + human OIDC principal succeeds without CAGE_INTERNAL_TOKEN
+        # 3. Valid signed WebAuthn assertion + human OIDC principal succeeds without CAGE_INTERNAL_TOKEN
         valid_cdj, valid_binding = _make_valid_webauthn_binding(b"seed-valid")
+        valid_cdj_raw = base64.urlsafe_b64decode(
+            valid_cdj + "=" * (-len(valid_cdj) % 4)
+        )
+        valid_sig = (
+            base64.urlsafe_b64encode(
+                webauthn_priv.sign(
+                    auth_data_bytes + hashlib.sha256(valid_cdj_raw).digest(),
+                    ec.ECDSA(hashes.SHA256()),
+                )
+            )
+            .rstrip(b"=")
+            .decode("ascii")
+        )
         parked_tok = DeferToken(
             defer_id="defer-enforcing-1",
             thread_id="thr-enforcing-1",
@@ -246,7 +321,10 @@ class TestHitlWorkloadRefusalAndPosture:
         resp = await defer_escalate(
             defer_id="defer-enforcing-1",
             body=DeferEscalateRequest(
+                credential_id=cred_id,
                 client_data_json=valid_cdj,
+                authenticator_data=auth_data_b64,
+                signature=valid_sig,
                 challenge_binding=valid_binding,
             ),
             operator=human_principal,
@@ -328,12 +406,14 @@ class TestHitlWorkloadRefusalAndPosture:
 
 
 class TestEnforcingWebAuthnChallengeBinding:
-    """POAM-2026-196: Mandatory W3C WebAuthn challenge binding in enforcing postures."""
+    """POAM-2026-196 & POAM-2026-210: Mandatory cryptographic W3C WebAuthn assertion in enforcing postures."""
 
     @pytest.mark.asyncio
     async def test_approval_record_and_defer_queue_enforce_webauthn_in_production(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from cryptography.hazmat.primitives import hashes, serialization
+
         # Construct un-bound record in test posture first to test DeferQueue.approve defense-in-depth
         monkeypatch.setenv("CAGE_ENV", "test")
         unbound_record = ApprovalRecord(
@@ -343,12 +423,43 @@ class TestEnforcingWebAuthnChallengeBinding:
             auth_principal_hash=hashlib.sha256(b"alice@example.com").hexdigest(),
         )
 
+        # Register an out-of-band ES256 WebAuthn credential for alice@example.com
+        rp_id = "console.cage.example"
+        origin = "https://console.cage.example"
+        cred_id = "Y3JlZC1hbGljZS1wcm9k"
+        webauthn_priv = ec.generate_private_key(ec.SECP256R1())
+        webauthn_pub_pem = (
+            webauthn_priv.public_key()
+            .public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            .decode("utf-8")
+        )
+        monkeypatch.setenv("CAGE_WEBAUTHN_RP_ID", rp_id)
+        monkeypatch.setenv("CAGE_WEBAUTHN_ALLOWED_ORIGINS", origin)
+        monkeypatch.setenv(
+            "CAGE_WEBAUTHN_CREDENTIALS_JSON",
+            json.dumps(
+                {
+                    "credentials": [
+                        {
+                            "credential_id": cred_id,
+                            "operator_urn": "alice@example.com",
+                            "alg": "ES256",
+                            "public_key_pem": webauthn_pub_pem,
+                        }
+                    ]
+                }
+            ),
+        )
+
         # Switch to enforcing production posture
         monkeypatch.setenv("CAGE_ENV", "production")
 
         with pytest.raises(
             ValueError,
-            match="WebAuthn client_data_json and challenge_binding are mandatory",
+            match="credential_id, client_data_json, authenticator_data, signature, and challenge_binding are mandatory",
         ):
             ApprovalRecord(
                 approver_urn="alice@example.com",
@@ -357,9 +468,46 @@ class TestEnforcingWebAuthnChallengeBinding:
                 auth_principal_hash=hashlib.sha256(b"alice@example.com").hexdigest(),
             )
 
-        # Wrong WebAuthn ceremony type (webauthn.create instead of webauthn.get) rejected
+        # Even with client_data_json + challenge_binding, omitting signature/authenticator_data under auth_method="OIDC" fails closed
+        only_cdj, only_binding = _make_valid_webauthn_binding(b"oidc-channel-check")
+        with pytest.raises(
+            ValueError,
+            match="credential_id, client_data_json, authenticator_data, signature, and challenge_binding are mandatory",
+        ):
+            ApprovalRecord(
+                approver_urn="alice@example.com",
+                approved_at_utc="2026-11-08T12:00:00Z",
+                auth_method="OIDC",
+                auth_principal_hash=hashlib.sha256(b"alice@example.com").hexdigest(),
+                client_data_json=only_cdj,
+                challenge_binding=only_binding,
+            )
+
+        auth_data_bytes = (
+            hashlib.sha256(rp_id.encode("utf-8")).digest()
+            + b"\x05"
+            + (1).to_bytes(4, "big")
+        )
+        auth_data_b64 = (
+            base64.urlsafe_b64encode(auth_data_bytes).rstrip(b"=").decode("ascii")
+        )
+
+        # Wrong WebAuthn ceremony type (webauthn.create instead of webauthn.get) rejected even when signed
         bad_type_cdj, bad_type_binding = _make_valid_webauthn_binding(
             b"ceremony-check", ceremony_type="webauthn.create"
+        )
+        bad_cdj_raw = base64.urlsafe_b64decode(
+            bad_type_cdj + "=" * (-len(bad_type_cdj) % 4)
+        )
+        bad_sig = (
+            base64.urlsafe_b64encode(
+                webauthn_priv.sign(
+                    auth_data_bytes + hashlib.sha256(bad_cdj_raw).digest(),
+                    ec.ECDSA(hashes.SHA256()),
+                )
+            )
+            .rstrip(b"=")
+            .decode("ascii")
         )
         with pytest.raises(
             ValueError, match="WebAuthn challenge binding verification failed"
@@ -369,7 +517,10 @@ class TestEnforcingWebAuthnChallengeBinding:
                 approved_at_utc="2026-11-08T12:00:00Z",
                 auth_method="OIDC",
                 auth_principal_hash=hashlib.sha256(b"alice@example.com").hexdigest(),
+                credential_id=cred_id,
                 client_data_json=bad_type_cdj,
+                authenticator_data=auth_data_b64,
+                signature=bad_sig,
                 challenge_binding=bad_type_binding,
             )
 
@@ -378,19 +529,35 @@ class TestEnforcingWebAuthnChallengeBinding:
         queue = DeferQueue(mock_redis)
         with pytest.raises(
             ValueError,
-            match="WebAuthn client_data_json and challenge_binding are mandatory",
+            match="credential_id, client_data_json, authenticator_data, signature, and challenge_binding are mandatory",
         ):
             await queue.approve("defer-prod-1", unbound_record)
         mock_redis.hmget.assert_not_awaited()
 
-        # Valid webauthn.get challenge binding succeeds and populates client_data_hash
+        # Valid signed ES256 webauthn.get assertion succeeds under auth_method="OIDC" and populates client_data_hash
         valid_cdj, valid_binding = _make_valid_webauthn_binding(b"prod-challenge-ok")
+        valid_cdj_raw = base64.urlsafe_b64decode(
+            valid_cdj + "=" * (-len(valid_cdj) % 4)
+        )
+        valid_sig = (
+            base64.urlsafe_b64encode(
+                webauthn_priv.sign(
+                    auth_data_bytes + hashlib.sha256(valid_cdj_raw).digest(),
+                    ec.ECDSA(hashes.SHA256()),
+                )
+            )
+            .rstrip(b"=")
+            .decode("ascii")
+        )
         valid_record = ApprovalRecord(
             approver_urn="alice@example.com",
             approved_at_utc="2026-11-08T12:00:00Z",
             auth_method="OIDC",
             auth_principal_hash=hashlib.sha256(b"alice@example.com").hexdigest(),
+            credential_id=cred_id,
             client_data_json=valid_cdj,
+            authenticator_data=auth_data_b64,
+            signature=valid_sig,
             challenge_binding=valid_binding,
         )
         assert valid_record.verify_webauthn_challenge() is True
@@ -449,6 +616,69 @@ class TestOidcKidVerificationAndAllowlist:
         )
         principal = await require_human_operator_identity(mock_request)
         assert principal.operator_urn == "alice@example.com"
+        assert principal.channel_provenance == "OIDC"
+
+    @pytest.mark.asyncio
+    async def test_gserviceaccount_email_with_numeric_sub_refused_even_when_allowlisted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """POAM-2026-282: SA ID tokens carry numeric sub + .gserviceaccount.com email."""
+        priv_key, pub_jwk = _generate_es256_jwk_and_key("kid-2026-12")
+        numeric_sa_sub = "112233445566778899001"
+        numeric_human_sub = "103399887766554433221"
+
+        monkeypatch.setenv("CAGE_OPERATOR_IDENTITY_ALLOW_OIDC", "true")
+        monkeypatch.setenv("CAGE_OPERATOR_OIDC_ISSUER", "https://idp.cage.example")
+        monkeypatch.setenv("CAGE_OPERATOR_OIDC_AUDIENCE", "cage-compliance-bridge")
+        monkeypatch.setenv("CAGE_OPERATOR_JWKS_JSON", json.dumps({"keys": [pub_jwk]}))
+        monkeypatch.setenv(
+            "CAGE_TRUSTED_OPERATOR_IDENTITIES",
+            f"{numeric_sa_sub},{numeric_human_sub}",
+        )
+
+        # 1. Numeric SA sub + .gserviceaccount.com email (case-insensitive) -> HTTP 403
+        for sa_email in (
+            "cage-deployer@proj-123.iam.gserviceaccount.com",
+            "123456789012-compute@Developer.GServiceAccount.COM",
+        ):
+            sa_token = _mint_oidc_jwt(
+                priv_key,
+                sub=numeric_sa_sub,
+                email=sa_email,
+                kid="kid-2026-12",
+            )
+            mock_req = MagicMock()
+            mock_req.headers = {"x-cage-operator-token": sa_token}
+            mock_req.attributes = None
+            with pytest.raises(HTTPException) as exc_info:
+                await require_human_operator_identity(mock_req)
+            assert exc_info.value.status_code == 403
+            assert sa_email in str(exc_info.value.detail)
+            assert "cannot authenticate as a human OIDC operator" in str(
+                exc_info.value.detail
+            )
+
+        # 2. Startup posture also refuses .gserviceaccount.com directly in allowlist
+        monkeypatch.setenv(
+            "CAGE_TRUSTED_OPERATOR_IDENTITIES",
+            "cage-deployer@proj-123.iam.gserviceaccount.com",
+        )
+        with pytest.raises(RuntimeError, match="POAM-2026-196"):
+            validate_operator_identity_posture()
+
+        # 3. Numeric human sub + human email passes through normally
+        monkeypatch.setenv("CAGE_TRUSTED_OPERATOR_IDENTITIES", numeric_human_sub)
+        human_token = _mint_oidc_jwt(
+            priv_key,
+            sub=numeric_human_sub,
+            email="alice@example.com",
+            kid="kid-2026-12",
+        )
+        human_req = MagicMock()
+        human_req.headers = {"x-cage-operator-token": human_token}
+        human_req.attributes = None
+        principal = await require_human_operator_identity(human_req)
+        assert principal.operator_urn == numeric_human_sub
         assert principal.channel_provenance == "OIDC"
 
     @pytest.mark.asyncio

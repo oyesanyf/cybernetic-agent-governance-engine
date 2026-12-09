@@ -34,6 +34,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -117,7 +118,7 @@ class TestPoam208DualFieldMagnitudeValidation:
                 amount_minor=100,
                 currency="USD",
                 confidence=0.99,
-                transaction_id="550e8400-e29b-41d4-a716-446655440000",
+                idempotency_key="550e8400-e29b-41d4-a716-446655440000",
             )
 
         consistent = TradeOrder(
@@ -352,6 +353,8 @@ class TestPoam209InferenceProxyBoundaries:
         )
         mock_tracer.start_as_current_span.return_value.__exit__ = lambda *a: None
 
+        from src.gateway.governance.quarantine_actuator import QuarantineProbeResult
+
         with (
             patch(
                 "src.gateway.governance.semantic_rail_factory.semantic_rails_refusal",
@@ -376,9 +379,9 @@ class TestPoam209InferenceProxyBoundaries:
                 return_value="spiffe://cluster.local/ns/default/sa/inference-test-agent",
             ),
             patch(
-                "src.gateway.governance.quarantine_actuator.is_workload_quarantined",
+                "src.gateway.server.quarantine_guard.probe_workload_quarantine",
                 new_callable=AsyncMock,
-                return_value=False,
+                return_value=QuarantineProbeResult(quarantined=False),
             ),
             patch(
                 "src.gateway.server.inference_proxy._get_token_quota_proxy",
@@ -631,42 +634,104 @@ class TestPoam210DeferEndpointsAndWebAuthn:
             .rstrip("=")
         )
 
-        for bad_sig, bad_auth_data in (
-            (None, None),
-            ("", "dGVzdC1hdXRoLWRhdGE"),
-            ("   ", "dGVzdC1hdXRoLWRhdGE"),
-            ("dGVzdC1zaWduYXR1cmU", ""),
-            ("dGVzdC1zaWduYXR1cmU", "   "),
+        with patch.dict(os.environ, {"CAGE_ENV": "dev"}, clear=False):
+            for bad_sig, bad_auth_data in (
+                (None, None),
+                ("", "dGVzdC1hdXRoLWRhdGE"),
+                ("   ", "dGVzdC1hdXRoLWRhdGE"),
+                ("dGVzdC1zaWduYXR1cmU", ""),
+                ("dGVzdC1zaWduYXR1cmU", "   "),
+                ("dGVzdC1zaWduYXR1cmU", "dGVzdC1hdXRoLWRhdGE"),
+            ):
+                forged = ApprovalRecord(
+                    approver_urn="alice@example.com",
+                    approved_at_utc="2026-11-13T00:00:00Z",
+                    auth_method="WEBAUTHN",
+                    auth_principal_hash="a" * 64,
+                    credential_id="Y3JlZC1hbGljZS0x",
+                    client_data_json=client_json_b64,
+                    challenge_binding=challenge_bytes.hex(),
+                    signature=bad_sig,
+                    authenticator_data=bad_auth_data,
+                )
+                assert forged.verify_webauthn_challenge() is False
+
+                queue = DeferQueue(AsyncMock())
+                with pytest.raises(ValueError, match="WebAuthn|CAGE_WEBAUTHN"):
+                    await queue.approve("defer-webauthn-210", forged)
+
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        priv = ec.generate_private_key(ec.SECP256R1())
+        pub_pem = (
+            priv.public_key()
+            .public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            .decode("utf-8")
+        )
+        rp_id = "console.cage.example"
+        origin = "https://console.cage.example"
+        cred_id = "Y3JlZC1hbGljZS0yMTA"
+        signed_cdj_bytes = json.dumps(
+            {
+                "type": "webauthn.get",
+                "challenge": challenge_b64,
+                "origin": origin,
+                "crossOrigin": False,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        signed_cdj_b64 = (
+            base64.urlsafe_b64encode(signed_cdj_bytes).rstrip(b"=").decode("ascii")
+        )
+        auth_data_bytes = (
+            hashlib.sha256(rp_id.encode("utf-8")).digest()
+            + b"\x05"
+            + (1).to_bytes(4, "big")
+        )
+        sig_bytes = priv.sign(
+            auth_data_bytes + hashlib.sha256(signed_cdj_bytes).digest(),
+            ec.ECDSA(hashes.SHA256()),
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "CAGE_WEBAUTHN_RP_ID": rp_id,
+                "CAGE_WEBAUTHN_ALLOWED_ORIGINS": origin,
+                "CAGE_WEBAUTHN_CREDENTIALS_JSON": json.dumps(
+                    {
+                        "credentials": [
+                            {
+                                "credential_id": cred_id,
+                                "operator_urn": "alice@example.com",
+                                "alg": "ES256",
+                                "public_key_pem": pub_pem,
+                            }
+                        ]
+                    }
+                ),
+            },
+            clear=False,
         ):
-            forged = ApprovalRecord(
+            valid = ApprovalRecord(
                 approver_urn="alice@example.com",
                 approved_at_utc="2026-11-13T00:00:00Z",
-                auth_method="WEBAUTHN",
+                auth_method="OIDC",
                 auth_principal_hash="a" * 64,
-                client_data_json=client_json_b64,
+                credential_id=cred_id,
+                client_data_json=signed_cdj_b64,
                 challenge_binding=challenge_bytes.hex(),
-                signature=bad_sig,
-                authenticator_data=bad_auth_data,
+                authenticator_data=base64.urlsafe_b64encode(auth_data_bytes)
+                .rstrip(b"=")
+                .decode("ascii"),
+                signature=base64.urlsafe_b64encode(sig_bytes)
+                .rstrip(b"=")
+                .decode("ascii"),
             )
-            assert forged.verify_webauthn_challenge() is False
-
-            queue = DeferQueue(AsyncMock())
-            with pytest.raises(
-                ValueError, match="WebAuthn challenge binding verification failed"
-            ):
-                await queue.approve("defer-webauthn-210", forged)
-
-        valid = ApprovalRecord(
-            approver_urn="alice@example.com",
-            approved_at_utc="2026-11-13T00:00:00Z",
-            auth_method="WEBAUTHN",
-            auth_principal_hash="a" * 64,
-            client_data_json=client_json_b64,
-            challenge_binding=challenge_bytes.hex(),
-            signature="dGVzdC1zaWduYXR1cmU",
-            authenticator_data="dGVzdC1hdXRoLWRhdGE",
-        )
-        assert valid.verify_webauthn_challenge() is True
+            assert valid.verify_webauthn_challenge() is True
 
 
 # ===========================================================================
@@ -707,17 +772,22 @@ class TestPoam211OnlinePreviewShadowStateIsolation:
     async def test_online_validate_action_and_govern_ignore_shadow_and_headroom_spoofing(
         self, monkeypatch: pytest.MonkeyPatch, connected_evidence_sink: Any
     ) -> None:
+        from tests.fixtures.enforcing_bootstrap import (
+            install_hermetic_enforcing_bootstrap,
+            seed_signed_cash_snapshot,
+        )
+
         server = fakeredis.FakeServer()
+        boot = install_hermetic_enforcing_bootstrap(monkeypatch, redis_server=server)
+        await asyncio.to_thread(seed_signed_cash_snapshot, boot, cash_balance=1200.0)
         async_barrier_redis = fakeredis.aioredis.FakeRedis(
             server=server, decode_responses=False
         )
-        sync_barrier_redis = fakeredis.FakeRedis(server=server, decode_responses=True)
         fiscal_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
 
         # Authoritative Redis state has $1,200 cash (floor $1,000 -> h=200, gamma=0.5 -> max $100)
         # and $990 spent out of $1,000 daily fiscal cap ($10 remaining).
         await async_barrier_redis.set("safety:current_cash", "1200.0")
-        await async_barrier_redis.set("safety:fence_epoch", "0")
         raw_redis_mod = MagicMock()
         raw_redis_mod.get_raw_client.return_value = async_barrier_redis
         monkeypatch.setattr(
@@ -725,7 +795,7 @@ class TestPoam211OnlinePreviewShadowStateIsolation:
         )
         monkeypatch.setattr(
             "src.gateway.governance.safety.cbf_engine.sync_redis_client",
-            sync_barrier_redis,
+            boot.sync_redis,
         )
 
         cbf = ControlBarrierFunction(
@@ -768,6 +838,7 @@ class TestPoam211OnlinePreviewShadowStateIsolation:
         # 2. If CBF cash is raised to $100,000 so only HITL + Fiscal preview run,
         #    barrier_preview MUST be FAIL ($5,000 > $10 authoritative fiscal headroom), NOT PASS!
         await async_barrier_redis.set("safety:current_cash", "100000.0")
+        await asyncio.to_thread(seed_signed_cash_snapshot, boot, cash_balance=100000.0)
         parked_tokens: list[DeferToken] = []
 
         class _CaptureDeferQueue:
@@ -795,14 +866,25 @@ class TestPoam211OnlinePreviewShadowStateIsolation:
             0
         ].opa_input_snapshot.get("params", {})
 
-        # 3. Direct tier.evaluate() in staging/production also ignores shadow/headroom keys
-        await async_barrier_redis.set("safety:current_cash", "1200.0")
+        # 3. Direct tier.evaluate() in staging/production without signed snapshot ignores shadow/headroom keys
+        unseeded_server = fakeredis.FakeServer()
+        unseeded_async = fakeredis.aioredis.FakeRedis(
+            server=unseeded_server, decode_responses=False
+        )
+        await unseeded_async.set("safety:current_cash", "1200.0")
+        await unseeded_async.set("safety:fence_epoch", "1")
+        raw_redis_mod.get_raw_client.return_value = unseeded_async
+        monkeypatch.setattr(
+            "src.gateway.governance.safety.cbf_engine.sync_redis_client",
+            fakeredis.FakeRedis(server=unseeded_server, decode_responses=True),
+        )
         with patch.dict(os.environ, {"CAGE_ENV": "staging"}, clear=False):
             cbf_violations = await CBFTierPlugin(cbf).evaluate(
                 "execute_trade", dict(spoofed_params)
             )
             assert len(cbf_violations) == 1
-            assert cbf_violations[0].code == "CBF_BARRIER_VIOLATED"
+            assert cbf_violations[0].code == "CBF_RECONCILIATION_UNAVAILABLE"
+            assert cbf_violations[0].kind is ViolationKind.INFRASTRUCTURE
             fiscal_violations = await FiscalTierPlugin(fiscal_guard).evaluate(
                 "execute_trade", dict(spoofed_params)
             )
@@ -811,6 +893,7 @@ class TestPoam211OnlinePreviewShadowStateIsolation:
 
         # 4. Offline FoundationModelEvalHarness (preview_action in non-enforcing posture)
         #    continues to honor initial_shadow_state cleanly without touching live Redis!
+        monkeypatch.setenv("CAGE_ENV", "dev")
         offline_gov = make_governor(
             core_stages=(),
             classifier=default_classifier(),

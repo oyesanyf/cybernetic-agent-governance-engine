@@ -12,13 +12,15 @@ This document maps the **Neuro-Cybernetic Governance** implementation to the cla
 
 ## Compliance Model: Continuous Audit ("Evidence-Loop")
 
-Runtime Enforcement (NeMo + OPA)
-↓ OTel spans tagged iso42001.control_id
-Evidence Store (Langfuse)
-↓ time-windowed aggregation (langfuse-bridge)
-Lula Validation (Real-time CronJob every 6h)
-↓ Deterministic OSCAL Assessment Result (signed via HMAC)
-Feedback Loop (complianceAuditWorkflow → Langfuse compliance project)
+```
+Runtime Enforcement (NeMo + Gateway Governor)
+↓ Hash-chained records → Redis Streams (`cage:evidence:stream`) & WORM Cold Store
+Evidence Custodian (`src/compliance_bridge/` — KMS-signed `cage-evidence-batch/2`)
+↓ Custodial metrics aggregation (`/v1/metrics/{A.5.2,A.5.3,A.9.2}`)
+Lula Validation (CronJob/lula-audit every 6h)
+↓ Deterministic OSCAL Assessment Results
+Audit Workflow (`src/compliance_bridge/audit_workflow.py` → `PubSubNotifier` alerting)
+```
 
 ---
 
@@ -33,28 +35,28 @@ Feedback Loop (complianceAuditWorkflow → Langfuse compliance project)
 ### Clause 8: Operation
 
 - **8.1 Operational planning and control:**
-  - **Implementation:** The **Governance Gateway** acts as the operational control point, enforcing policies on all AI actions via the **8-tier governance pipeline** (FTRA pre-pipeline boundary gate plus 7 in-pipeline tiers via [`src/gateway/governance/governor/stages/opa.py`](../../../src/gateway/governance/governor/stages/opa.py)): NoDirectBind invariant → PII sanitization → CBF + OPA concurrent → Causal gatekeeper → Confabulation scoring → Consensus → Confidence band (plus the phase-1 `fria` tier under `EU_ECB` only).
+  - **Implementation:** The **Governance Gateway** acts as the operational control point, enforcing policies on all AI actions via the **7-tier deterministic two-phase governance pipeline** (`ftra, stpa, opa, confidence, consensus, cbf, fiscal`, plus opt-in `causal` and regional `EU_ECB` `fria`, via [`src/gateway/governance/governor/pipeline.py`](../../../src/gateway/governance/governor/pipeline.py)): Phase 1 read-only stages execute sequentially before Phase 2 mutating commit barriers (`cbf` → `fiscal`).
   - **Code:** [`src/gateway/server/governance_middleware.py`](../../../src/gateway/server/governance_middleware.py)
 - **8.2 AI Risk Assessment:**
-  - **Implementation:** The **8-tier governance pipeline** (FTRA + 7 in-pipeline tiers) performs real-time risk assessment (STPA, CBF, causal SCM) on every tool call. OPA Rego policies enforce fiscal limits and RBAC. The Control Barrier Function provides a formal mathematical safety guarantee via `h(S(t+1)) ≥ (1−γ)·h(S(t))`.
+  - **Implementation:** The **7-tier deterministic governance pipeline** (plus opt-in `causal`) performs real-time risk assessment (STPA, OPA, CBF) on every tool call. OPA Rego policies enforce fiscal limits and RBAC. The Control Barrier Function provides a formal mathematical safety guarantee via `h(S(t+1)) ≥ (1−γ)·h(S(t))`.
   - **Code:** [`src/cage_finance/opa/trade_governance.rego`](../../../src/cage_finance/opa/trade_governance.rego), [`src/gateway/governance/safety/cbf_engine.py`](../../../src/gateway/governance/safety/cbf_engine.py)
 
 ### Clause 9: Performance Evaluation
 
 - **9.1 Monitoring, measurement, analysis and evaluation:**
-  - **Implementation (Runtime):** The **Evaluator Agent (System 3)** acts as the real-time monitor, racing against execution to detect anomalies.
+  - **Implementation (Runtime):** The **Evaluator Agent (System 3)** acts as the real-time monitor, inspecting tool/action plans against gateway invariants.
   - **Code:** [`src/governed_financial_advisor/agents/evaluator/agent.py`](../../../src/governed_financial_advisor/agents/evaluator/agent.py)
   - **Implementation (Continuous Audit):** **Lula** validates each ISO 42001 control every 6 hours via the `compliance_bridge` API. Findings are expressed as **OSCAL Assessment Results** using a deterministic Python parser ([`oscal_parser.py`](../../../src/compliance_bridge/oscal_parser.py)) to ensure high-integrity evidence mapping.
   - **Lula Manifests:** `compliance/lula/`
   - **Bridge Service:** `src/compliance_bridge/`
-  - **Telemetry:** OpenTelemetry spans tagged with `iso42001.control_id` flow to Langfuse. The bridge aggregates them into a `safety_rate` per control over a 24-hour window with a 48-hour staleness guard and a configurable startup grace period.
-  - **Assessment State Integrity (CAGE v2.2.0):** Each OSCAL finding carries one of four states: `PASS`, `FAIL`, `NOT_APPLICABLE`, or `ERROR`. A scanner/collector failure ("fetch failed", timeout) maps to `ERROR` — **never** to `NOT_APPLICABLE`. This distinction is required by NIST SP 800-53A §3.2: evaluation errors must be flagged as Incomplete/Unknown so auditors can investigate the evidence gap. `ERROR` findings on critical controls (SC-4, A.9.2, A.8.4) trigger the same Slack/PagerDuty alert as explicit `FAIL` findings and score `0.0` in Langfuse. See [`src/compliance_bridge/oscal_parser.py`](../../../src/compliance_bridge/oscal_parser.py) and [`GOVERNANCE_CROSSWALK.md`](../cross-region/GOVERNANCE_CROSSWALK.md) for the full state table.
+  - **Telemetry & Custody Metrics:** `/v1/metrics/{control_id}` computes `safety_rate` and `evidence_age_seconds` over authoritative `EvidenceStreamSink` Redis DB 1 / WORM custody records (with operational OTLP spans exported separately for observability).
+  - **Assessment State Integrity (CAGE v2.2.0+):** Each OSCAL finding carries one of four states: `PASS`, `FAIL`, `NOT_APPLICABLE`, or `ERROR`. A scanner/collector failure ("fetch failed", timeout) maps to `ERROR` — **never** to `NOT_APPLICABLE`. This distinction is required by NIST SP 800-53A §3.2: evaluation errors must be flagged as Incomplete/Unknown so auditors can investigate the evidence gap. See [`src/compliance_bridge/oscal_parser.py`](../../../src/compliance_bridge/oscal_parser.py) and [`GOVERNANCE_CROSSWALK.md`](../cross-region/GOVERNANCE_CROSSWALK.md) for the full state table.
 
 ### Clause 10: Improvement
 
 - **10.1 Nonconformity and corrective action:**
-  - **Implementation (Immediate):** The **Interrupt Mechanism** (Redis-based) is an automated corrective action that stops nonconforming behavior immediately via the `trigger_safety_intervention` tool.
-  - **Implementation (Audit-Driven):** The **complianceAuditWorkflow** (Mastra) ingests OSCAL findings back into Langfuse and fires Slack/PagerDuty alerts for critical control failures (A.9.2 Data Privacy, SC-4 Fiscal Limits). **Correction (`2026-11-16`, `POAM-2026-230`):** every committed profile pins the compliance-bridge `alert_channel` to `console`, so these alerts are log lines and reach no one until `POAM-2026-230` closes.
+  - **Implementation (Immediate):** The **Interrupt Mechanism** (Redis-based) is an automated corrective action that stops nonconforming behavior via LangGraph HITL/deferral flows.
+  - **Implementation (Audit-Driven):** The Python [`audit_workflow.py`](../../../src/compliance_bridge/audit_workflow.py) dispatches alerts for critical control failures (`A.9.2`, `SC-4`, `A.8.4`). **Note (`POAM-2026-230`):** enforcing postures refuse `console` at plan time and pod startup, publishing to GCP Cloud Pub/Sub via `PubSubNotifier` as CAGE's verified reference-architecture terminal sink, with Slack/Webhook/PagerDuty or downstream human fan-out adopter-operated.
   - **Code:** [`src/compliance_bridge/audit_workflow.py`](../../../src/compliance_bridge/audit_workflow.py)
 
 ---
@@ -67,10 +69,10 @@ Feedback Loop (complianceAuditWorkflow → Langfuse compliance project)
 | **A.5.2** | Social Impact Assessment   | NeMo output rail + Aho-Corasick Tier-1 | [`lula-validation-a52.yaml`](../../../compliance/lula/lula-validation-a52.yaml) | safety_rate ≥ 99%                   | No                       |
 | **A.5.3** | Logging and Monitoring     | OTel spans → Langfuse (all tiers)      | [`lula-validation-a53.yaml`](../../../compliance/lula/lula-validation-a53.yaml) | safety_rate ≥ 98%                   | No                       |
 | **A.9.2** | Data Transfer to Suppliers | Presidio PII masking (NeMo input rail) | [`lula-validation-a92.yaml`](../../../compliance/lula/lula-validation-a92.yaml) | safety_rate = 100% (zero tolerance) | **Yes** — CRITICAL_CONTROL |
-| **SC-4**  | Fiscal Limits and RBAC     | `trade_governance.rego` (OPA)          | [`lula-validation-sc4.yaml`](../../../compliance/lula/lula-validation-sc4.yaml) | k8s label present                   | **Yes** — CRITICAL_CONTROL |
+| **SC-4**  | Fiscal Limits and RBAC     | `trade_governance.rego` (OPA)          | [`lula-validation-sc4.yaml`](../../../compliance/lula/lula-validation-sc4.yaml) | Config check only (`Stub`, `POAM-2026-265`) | **Yes** — CRITICAL_CONTROL |
 | **A.8.4** | AI System Operation Controls | HITL + Saga WAL; DEFER state machine | N/A (no manifest)                                                         | STPA UCA checks pass                | **Yes** — CRITICAL_CONTROL |
 
-> **Note on `ERROR` state (CAGE v2.2.0):** A scanner/collector failure on any control produces an `ERROR` finding — not `NOT_APPLICABLE`. For the three `CRITICAL_CONTROL` entries above (A.9.2, SC-4, A.8.4), an `ERROR` finding triggers the same Slack/PagerDuty alert as an explicit `FAIL` (**Correction (`2026-11-16`, `POAM-2026-230`):** no committed profile configures Slack or PagerDuty, so that alert is a log line until `POAM-2026-230` closes). This ensures evidence gaps on the most sensitive controls are never silently hidden. See [`src/compliance_bridge/oscal_parser.py`](../../../src/compliance_bridge/oscal_parser.py) and [`GOVERNANCE_CROSSWALK.md`](../cross-region/GOVERNANCE_CROSSWALK.md) for the full four-state semantics table.
+> **Note on `ERROR` state (CAGE v2.2.0):** A scanner/collector failure on any control produces an `ERROR` finding — not `NOT_APPLICABLE`. For the three `CRITICAL_CONTROL` entries above (A.9.2, SC-4, A.8.4), an `ERROR` finding triggers the same external notifier alert as an explicit `FAIL` (`PubSubNotifier` verified terminal sink in CAGE's reference architecture, with Slack/Webhook/PagerDuty fan-out adopter-operated; `POAM-2026-230`). This ensures evidence gaps on the most sensitive controls are never silently hidden. See [`src/compliance_bridge/oscal_parser.py`](../../../src/compliance_bridge/oscal_parser.py) and [`GOVERNANCE_CROSSWALK.md`](../cross-region/GOVERNANCE_CROSSWALK.md) for the full four-state semantics table.
 
 ---
 
@@ -136,10 +138,10 @@ A `risk_score` above the configured threshold triggers a `DEFER` (HITL escalatio
 The causal gatekeeper ([`src/gateway/governance/causal/gatekeeper.py`](../../../src/gateway/governance/causal/gatekeeper.py)) applies a marginal risk boundary:
 
 ```
-(0.5 + β × amount / normalization_scale) > 0.95  →  DENY
+(β × amount / normalization_scale) > 0.45  →  DENY
 ```
 
-β is fitted per normalised unit of trade amount ($10,000 for finance), so the scale cancels; on the finance synthetic telemetry the boundary trips at about $9,144.
+β is fitted per normalised unit of trade amount ($10,000 for finance), so the scale cancels; on the finance synthetic telemetry the boundary trips at about $9,144 (`$9,143.93`).
 
 The `PlaceboTreatmentRefuter` runs 50 simulations on a row permutation of the treatment to validate causal estimates before they are used in the boundary check. The world model is refused when the refutation result is missing, non-finite or has zero spread, when p < 0.05, or when |eff| > 0.2 per normalised unit.
 

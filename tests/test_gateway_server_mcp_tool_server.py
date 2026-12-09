@@ -101,6 +101,7 @@ def _mock_governor(
     governor.verify = AsyncMock(return_value=verify_result or {"violations": []})
     governor.components = MagicMock()
     governor.components.opa.evaluate_policy = AsyncMock(return_value=opa_decision)
+    governor.components.opa.verify_authz_immutable = AsyncMock()
     return governor
 
 
@@ -406,16 +407,46 @@ class TestMCPToolServerFunctions:
 
     @pytest.mark.asyncio
     async def test_check_market_status(self):
-        import sys
+        # check_market_status was moved to cage_finance plugin as a tool registration;
+        # this local test validates get_market_data() formatting without live HTTP.
+        import src.governed_financial_advisor.tools.market_data_tool as md_mod
 
-        # check_market_status was moved to cage_finance plugin as a tool registration
-        # This test now validates the market data stub directly
-        from src.governed_financial_advisor.tools.market_data_tool import (
-            get_market_data,
-        )
+        class _FakeTable:
+            def to_markdown(self) -> str:
+                return "| Close | Volume |\n| 185.5 | 1000 |"
 
-        res = get_market_data("AAPL")
-        assert "AAPL" in res
+        class _FakeIloc:
+            def __getitem__(self, idx: int) -> dict[str, float]:
+                assert idx == -1
+                return {"Close": 185.5}
+
+        class _FakeHist:
+            empty = False
+            iloc = _FakeIloc()
+
+            def __getitem__(self, cols: list[str]) -> _FakeTable:
+                assert cols == ["Close", "Volume"]
+                return _FakeTable()
+
+        fake_stock = MagicMock()
+        fake_stock.history.return_value = _FakeHist()
+        fake_stock.news = [
+            {
+                "content": {
+                    "title": "AAPL Earnings Beat",
+                    "provider": {"displayName": "MarketWire"},
+                    "clickThroughUrl": {"url": "https://example.invalid/aapl"},
+                }
+            }
+        ]
+
+        with patch.object(md_mod.yf, "Ticker", return_value=fake_stock) as mock_ticker:
+            res = md_mod.get_market_data("AAPL")
+
+        mock_ticker.assert_called_once_with("AAPL")
+        assert "# Market Data Report for AAPL" in res
+        assert "185.50" in res
+        assert "AAPL Earnings Beat" in res
 
     @pytest.mark.asyncio
     async def test_verify_content_safety(self, monkeypatch):
@@ -492,6 +523,48 @@ class TestActivateDomainOpaHandshake:
         tool_provider.register_tools.assert_not_called()
         assert getattr(mod.app.state, "governor", None) is None
 
+    def test_authz_immutability_failure_aborts_startup_before_install(self):
+        # Fail verify_authz_immutable (planted permissive OPA PUT=200)
+        import sys
+
+        from src.gateway.core.policy import OPAPolicyMismatchError
+        from src.gateway.governance.contracts import DomainConfig, PluginContribution
+
+        config = DomainConfig(
+            ftra_registry_path=MagicMock(),
+            opa_package="trade.governance",
+            opa_required_rules=("allow",),
+        )
+        tp2 = MagicMock()
+        gov2 = _mock_governor()
+        gov2.components.opa.verify_domain_policy = AsyncMock()
+        gov2.components.opa.verify_authz_immutable = AsyncMock(
+            side_effect=OPAPolicyMismatchError(
+                "OPA failed to refuse policy write (PUT /v1/policies returned HTTP 200)"
+            )
+        )
+        gov2.components.contributions = (
+            PluginContribution(domain="finance", tool_provider=tp2),
+        )
+        with patch.dict("sys.modules", _mcp_import_stubs()):
+            sys.modules.pop("src.gateway.server.mcp_tool_server", None)
+            import src.gateway.server.mcp_tool_server as mod2
+
+            with (
+                patch(
+                    "src.gateway.governance.governor.bootstrap.bootstrap_governor",
+                    return_value=gov2,
+                ),
+                patch(
+                    "src.gateway.governance.plugin_loader.active_domain_config",
+                    return_value=config,
+                ),
+            ):
+                with pytest.raises(OPAPolicyMismatchError, match="HTTP 200"):
+                    asyncio.run(mod2._activate_domain())
+            tp2.register_tools.assert_not_called()
+            assert getattr(mod2.app.state, "governor", None) is None
+
     def test_verified_domain_is_installed_with_declared_package(self):
         verify = AsyncMock(return_value=None)
         governor, tool_provider, mod, outcome = self._run(verify)
@@ -538,8 +611,20 @@ class TestExecuteToolEndpointWorkloadIdentity:
         monkeypatch.setenv("CAGE_TRUSTED_CLIENT_IDENTITIES", trusted_id)
         with patch.dict("sys.modules", _mcp_import_stubs()):
             sys.modules.pop("src.gateway.server.mcp_tool_server", None)
-            import src.gateway.server.mcp_tool_server as mod
+            import fakeredis.aioredis
 
+            import src.gateway.server.mcp_tool_server as mod
+            from tests.fixtures.enforcing_bootstrap import (
+                install_hermetic_enforcing_bootstrap,
+            )
+
+            install_hermetic_enforcing_bootstrap(monkeypatch)
+            fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+            mod.app.state.redis = fake_redis
+            monkeypatch.setattr(
+                "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+                fake_redis,
+            )
             mod._rate_limit_buckets = {}
             req = MagicMock()
             req.scope = {
@@ -556,6 +641,9 @@ class TestExecuteToolEndpointWorkloadIdentity:
             assert res["status"] == "SUCCESS"
             assert "INTERVENTION_ACK" in res["output"]
 
+    @pytest.mark.covers(
+        "src.gateway.server.mcp_tool_server:execute_tool_endpoint#except EvidenceChainUnavailableError as exc:",
+    )
     @pytest.mark.asyncio
     async def test_execute_tool_maps_evidence_chain_unavailable_to_503(
         self, monkeypatch
@@ -571,8 +659,20 @@ class TestExecuteToolEndpointWorkloadIdentity:
         monkeypatch.setenv("CAGE_TRUSTED_CLIENT_IDENTITIES", trusted_id)
         with patch.dict("sys.modules", _mcp_import_stubs()):
             sys.modules.pop("src.gateway.server.mcp_tool_server", None)
-            import src.gateway.server.mcp_tool_server as mod
+            import fakeredis.aioredis
 
+            import src.gateway.server.mcp_tool_server as mod
+            from tests.fixtures.enforcing_bootstrap import (
+                install_hermetic_enforcing_bootstrap,
+            )
+
+            install_hermetic_enforcing_bootstrap(monkeypatch)
+            fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+            mod.app.state.redis = fake_redis
+            monkeypatch.setattr(
+                "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+                fake_redis,
+            )
             mod._rate_limit_buckets = {}
             gov = _mock_governor()
             gov.verify = AsyncMock(

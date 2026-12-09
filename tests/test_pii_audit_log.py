@@ -13,7 +13,7 @@
 # limitations under the License.
 # Closure regression guard for: POAM-2026-035
 
-"""Tests for PII audit log — AI 600-1 §2.2 (Data Privacy).
+"""Tests for PII audit log — AI 600-1 §2.4 (Data Privacy).
 
 POAM: AI600-002
 Phase: 1 (quick wins)
@@ -187,6 +187,29 @@ class TestPiiAuditLogJurisdictionalRetentionAuthority:
             region="EU_ECB",
         )
         assert "GDPR" in record["retention_authority"]
+
+    def test_missing_loaded_authority_or_bad_explicit_region_fails_closed(
+        self, monkeypatch
+    ):
+        from src.gateway.governance import constants as const_mod
+        from src.gateway.governance.env_posture import DeploymentRegionError
+
+        with pytest.raises(DeploymentRegionError, match="not a supported region"):
+            pii_audit_log(
+                trace_id="trace-bad",
+                entity_types=["SSN"],
+                redacted=True,
+                region="UNKNOWN",
+            )
+
+        monkeypatch.delitem(const_mod.PII_RETENTION_AUTHORITY, "APAC_MAS")
+        with pytest.raises(RuntimeError, match="APAC_MAS"):
+            pii_audit_log(
+                trace_id="trace-missing",
+                entity_types=["SSN"],
+                redacted=True,
+                region="APAC_MAS",
+            )
 
 
 pytestmark = [pytest.mark.unit, pytest.mark.local]

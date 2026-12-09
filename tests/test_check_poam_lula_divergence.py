@@ -372,7 +372,7 @@ def test_live_repository_passes_all_four_checks(
     assert stats["poam_closed_rows"] >= 130 and stats["poam_total_rows"] >= 220
     assert stats["poam_open_or_in_progress_rows"] >= 90
     assert stats["poam_detail_sections"] >= 100
-    assert stats["active_lula_manifests"] == 12
+    assert stats["active_lula_manifests"] == 10
 
 
 def test_zero_legacy_waiver_lists_or_control_stem_matching_remain() -> None:
@@ -1169,3 +1169,156 @@ def test_poam_235_short_circuit_closed_and_non_implemented_holds_audited(
         and "HOLDS claim cites no resolvable PR-CI runnable" in e
         for e in errs_d
     ), errs_d
+
+    # (e) HOLDS row citing a test suite that sets CAGE_SEAL_STRICT_MODE="false" fails Check 1 & Check 4
+    fallback_test = synthetic_repo / "tests" / "unit" / "test_fallback_seal_mode.py"
+    fallback_test.write_text(
+        "import os\nimport pytest\n"
+        "pytestmark = [pytest.mark.unit, pytest.mark.local]\n"
+        'os.environ.setdefault("CAGE_SEAL_STRICT_MODE", "false")\n\n'
+        "def test_non_strict_roundtrip() -> None:\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    rows_e = json.loads(json.dumps(orig_rows))
+    rows_e[0]["evidence_named"] = ["tests/unit/test_fallback_seal_mode.py"]
+    rows_e[0]["read_back"]["check"] = "tests/unit/test_fallback_seal_mode.py:L6"
+    rows_e[0]["cites"] = ["tests/unit/test_fallback_seal_mode.py:L1-L7"]
+    errs_e, _ = _write_rows(rows_e)
+    assert any(
+        "[Check 1: Read-Back]" in e and "setting CAGE_SEAL_STRICT_MODE=false" in e
+        for e in errs_e
+    ), errs_e
+    assert any(
+        "[Check 4: Census]" in e and "setting CAGE_SEAL_STRICT_MODE=false" in e
+        for e in errs_e
+    ), errs_e
+
+
+def test_active_lula_and_observed_boolean_truth_table_on_holds_rows(
+    synthetic_repo: pathlib.Path,
+) -> None:
+    """When pr_ci_runnable_ok is False, HOLDS requires BOTH active_lula_ok AND observed_ok."""
+    census_file = (
+        synthetic_repo / "compliance" / "oscal" / "evidence_claim_census.jsonl"
+    )
+    reg_file = (
+        synthetic_repo / "docs" / "compliance" / "OSCAL_EVIDENCE_CLAIM_REGISTER.md"
+    )
+    orig_rows = [
+        json.loads(line)
+        for line in census_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    def _eval(
+        evidence_named: list[str],
+        check_text: str,
+    ) -> list[str]:
+        mutated = json.loads(json.dumps(orig_rows))
+        mutated[0]["evidence_named"] = evidence_named
+        mutated[0]["cites"] = list(evidence_named)
+        mutated[0]["read_back"]["check"] = check_text
+        census_file.write_text(
+            "\n".join(json.dumps(r) for r in mutated) + "\n", encoding="utf-8"
+        )
+        reg_file.write_text(
+            census_mod.render_register_markdown(mutated),
+            encoding="utf-8",
+        )
+        errs, _ = drift.audit_poam_and_oscal(synthetic_repo)
+        return errs
+
+    # 1. Observed prose alone (active_lula_ok=False, observed_ok=True) MUST fail
+    errs_obs_only = _eval(
+        [],
+        "Observed 2026-11-20: kubectl get pods -n governance-stack -> 1/1 Running",
+    )
+    assert any(
+        "[Check 1: Read-Back]" in e and "Active Lula + Observed record" in e
+        for e in errs_obs_only
+    ), errs_obs_only
+
+    # 2. Disclaimed Stub Lula + Observed (active_lula_ok=False, observed_ok=True) MUST fail
+    errs_stub_obs = _eval(
+        [],
+        "compliance/lula/lula-validation-ac2.yaml (rated Stub; not evidence) ; "
+        "Observed 2026-11-20: lula validate -> pass",
+    )
+    assert any(
+        "[Check 1: Read-Back]" in e and "Active Lula + Observed record" in e
+        for e in errs_stub_obs
+    ), errs_stub_obs
+
+    # 3. Active Lula alone without Observed (active_lula_ok=True, observed_ok=False) MUST fail
+    errs_lula_only = _eval(
+        ["compliance/lula/lula-validation-sc4.yaml"],
+        "compliance/lula/lula-validation-sc4.yaml",
+    )
+    assert any(
+        "[Check 1: Read-Back]" in e and "Active Lula + Observed record" in e
+        for e in errs_lula_only
+    ), errs_lula_only
+
+    # 4. Active Lula + Observed (active_lula_ok=True, observed_ok=True) MUST pass
+    errs_both = _eval(
+        ["compliance/lula/lula-validation-sc4.yaml"],
+        "compliance/lula/lula-validation-sc4.yaml ; "
+        "Observed 2026-11-20: lula validate -f lula-validation-sc4.yaml -> satisfied",
+    )
+    assert errs_both == [], errs_both
+
+
+def test_deliberate_no_change_decision_requires_gate_or_explicit_disclaimer(
+    synthetic_repo: pathlib.Path,
+) -> None:
+    """Deliberate No-Change Decisions must cite a binding executable gate or state 'no gate exists'."""
+    poam_file = synthetic_repo / "docs" / "POAM.md"
+    orig_poam = poam_file.read_text(encoding="utf-8")
+
+    def _with_decision(row_line: str) -> list[str]:
+        block = (
+            "\n## Deliberate No-Change Decisions\n\n"
+            "| ID | Surface | Decision | Rationale |\n"
+            "|----|---------|----------|-----------|\n"
+            f"{row_line}\n"
+        )
+        poam_file.write_text(
+            orig_poam.replace("## Closed Findings", block + "\n## Closed Findings"),
+            encoding="utf-8",
+        )
+        errs, _ = drift.audit_poam_and_oscal(synthetic_repo)
+        return errs
+
+    # 1. Bare architectural claim with zero gate and no 'no gate exists' disclaimer fails closed
+    errs_bare = _with_decision(
+        "| RA-01 | `src/module.py` | Risk acceptance | Asserts all runtime calls follow invariant with zero test cited. |"
+    )
+    assert any("[Check 1: Invariant Gate]" in e and "RA-01" in e for e in errs_bare), (
+        errs_bare
+    )
+
+    # 2. Citing a valid runnable test that does NOT bind decision ID fails closed
+    errs_unbound = _with_decision(
+        "| RA-01 | `src/module.py` | Risk acceptance | Verified by `tests/unit/test_bound_guard.py` (which only binds POAM-2026-001). |"
+    )
+    assert any(
+        "[Check 1: Invariant Gate]" in e and "does not bind decision ID 'RA-01'" in e
+        for e in errs_unbound
+    ), errs_unbound
+
+    # 3. Citing a runnable test that explicitly binds the decision ID passes
+    guard = synthetic_repo / "tests" / "unit" / "test_bound_guard.py"
+    guard.write_text(
+        guard.read_text(encoding="utf-8") + "\n# RA-01\n", encoding="utf-8"
+    )
+    errs_bound = _with_decision(
+        "| RA-01 | `src/module.py` | Risk acceptance | Enforced by `tests/unit/test_bound_guard.py`. |"
+    )
+    assert errs_bound == [], errs_bound
+
+    # 4. Explicit 'no gate exists' acknowledgment passes when unverified
+    errs_disclaimed = _with_decision(
+        "| RA-02 | `src/module.py` | Risk acceptance | Manual review only; no gate exists today. |"
+    )
+    assert errs_disclaimed == [], errs_disclaimed

@@ -87,7 +87,7 @@ async def test_barrier_preview_exception_is_hard_violation() -> None:
     cbf.verify_action = AsyncMock(side_effect=ConnectionError("redis down"))
     result = await _dry_run([CBFTierPlugin(cbf)])
     assert [(v.code, v.kind) for v in result.violations] == [
-        ("TIER_EXCEPTION", ViolationKind.HARD)
+        ("TIER_EXCEPTION", ViolationKind.INFRASTRUCTURE)
     ]
     assert "ConnectionError" in result.violations[0].message
 
@@ -213,6 +213,8 @@ async def test_mutating_stage_without_preview_blocks_dry_run() -> None:
 # snapshotted before and after, so a write through any path (pipelines, Lua,
 # fence-epoch bookkeeping) shows up.
 
+import asyncio
+
 import fakeredis  # noqa: E402
 import fakeredis.aioredis  # noqa: E402
 
@@ -226,16 +228,20 @@ from src.cage_physical_ai.invariants import (  # noqa: E402
     SpatialSeparationBarrier,
     TorqueSaturationBarrier,
     spatial_cost_resolver,
-    torque_cost_resolver,
-    velocity_cost_resolver,
 )
 from src.cage_physical_ai.tiers.kinematic_barrier_tier import (
     KinematicBarrierTier,  # noqa: E402
 )
+from src.cage_physical_ai.upper_bound_guard import UpperBoundEnvelopeGuard  # noqa: E402
 from src.gateway.governance.governor.pipeline import BarrierPreview  # noqa: E402
 from src.gateway.governance.governor.reservation import ReservationScope  # noqa: E402
 from src.gateway.governance.safety.cbf_engine import (
     ControlBarrierFunction,  # noqa: E402
+)
+from tests.fixtures.enforcing_bootstrap import (  # noqa: E402
+    HermeticEnforcingBootstrap,
+    _HermeticCashProvider,
+    install_hermetic_enforcing_bootstrap,
 )
 
 _FISCAL_CAP = 10_000.0
@@ -243,8 +249,16 @@ _HEADROOM = 100_000.0  # every barrier state starts far from its threshold
 
 
 class _Backends:
-    def __init__(self) -> None:
-        self.barrier = fakeredis.aioredis.FakeRedis(decode_responses=False)
+    def __init__(
+        self,
+        server: fakeredis.FakeServer,
+        boot: HermeticEnforcingBootstrap,
+    ) -> None:
+        self.server = server
+        self.boot = boot
+        self.barrier = fakeredis.aioredis.FakeRedis(
+            server=server, decode_responses=False
+        )
         self.fiscal = fakeredis.aioredis.FakeRedis(decode_responses=True)
 
     async def snapshot(self) -> dict[str, dict[bytes, bytes | None]]:
@@ -262,13 +276,15 @@ class _Backends:
 
 @pytest.fixture
 async def backends(monkeypatch: pytest.MonkeyPatch) -> _Backends:
-    b = _Backends()
+    server = fakeredis.FakeServer()
+    boot = install_hermetic_enforcing_bootstrap(monkeypatch, redis_server=server)
+    b = _Backends(server, boot)
     raw = MagicMock()
     raw.get_raw_client.return_value = b.barrier
     monkeypatch.setattr("src.gateway.governance.safety.cbf_engine.redis_client", raw)
     monkeypatch.setattr(
         "src.gateway.governance.safety.cbf_engine.sync_redis_client",
-        fakeredis.FakeRedis(decode_responses=True),
+        boot.sync_redis,
     )
     return b
 
@@ -279,9 +295,42 @@ def _engine(invariant: Any, cost_resolver: Any) -> ControlBarrierFunction:
     )
 
 
-async def _seeded(backends: _Backends, *engines: ControlBarrierFunction) -> None:
+async def _seeded(
+    backends: _Backends,
+    *engines: Any,
+    scalar_overrides: dict[str, float] | None = None,
+) -> None:
+    from src.gateway.governance.reconciliation.daemon import GroundTruthReconciler
+
+    overrides = scalar_overrides or {}
+
+    def _seed_scalar(engine: Any) -> float:
+        inv_id = engine.invariant.invariant_id
+        if inv_id in overrides:
+            return overrides[inv_id]
+        if isinstance(engine, UpperBoundEnvelopeGuard):
+            return 0.0
+        return _HEADROOM
+
+    def _write_snapshots() -> None:
+        backends.boot.sync_redis.set("safety:fence_epoch", "1")
+        backends.boot.sync_redis.set("safety:fence_epoch_hwm", "1")
+        for engine in engines:
+            inv_id = engine.invariant.invariant_id
+            provider = _HermeticCashProvider(_seed_scalar(engine))
+            provider.invariant_id = inv_id
+            reconciler = GroundTruthReconciler(
+                provider=provider,
+                redis_client=backends.boot.sync_redis,
+                account_id="hermetic-test-desk",
+                signer=backends.boot.reconciler_signer,
+            )
+            snap = reconciler.reconcile(inv_id)
+            assert snap.is_valid, f"Failed seeding {inv_id}: {snap.error}"
+
     for engine in engines:
-        await backends.barrier.set(engine.redis_key, str(_HEADROOM))
+        await backends.barrier.set(engine.redis_key, str(_seed_scalar(engine)))
+    await asyncio.to_thread(_write_snapshots)
 
 
 #: Every phase-2 tier a plugin registers, with an action it claims and params
@@ -292,8 +341,8 @@ async def _phase2_cases(backends: _Backends) -> list[tuple[Any, str, dict[str, A
     serum = _engine(SerumConcentrationBarrier(), healthcare_cost_resolver)
     kinematic = (
         _engine(SpatialSeparationBarrier(), spatial_cost_resolver),
-        _engine(KinematicVelocityBarrier(), velocity_cost_resolver),
-        _engine(TorqueSaturationBarrier(), torque_cost_resolver),
+        UpperBoundEnvelopeGuard(invariant=KinematicVelocityBarrier()),
+        UpperBoundEnvelopeGuard(invariant=TorqueSaturationBarrier()),
     )
     await _seeded(backends, cash, serum, *kinematic)
     fiscal = FiscalLimitGuard(backends.fiscal, daily_cap_usd=_FISCAL_CAP)
@@ -471,3 +520,50 @@ async def test_evaluate_after_commit_leaves_barrier_state_unchanged(
     for _ in range(3):
         assert await tier.evaluate(action, params) == []
     assert await backends.snapshot() == committed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "breached_invariant_id",
+    ["physical_ai.kinematic_velocity", "physical_ai.torque_saturation"],
+)
+async def test_upper_bound_headroom_seed_fails_closed_in_preview(
+    backends: _Backends,
+    breached_invariant_id: str,
+) -> None:
+    """Seeding _HEADROOM (100_000.0) on velocity or torque now fails preview closed."""
+    kinematic = (
+        _engine(SpatialSeparationBarrier(), spatial_cost_resolver),
+        UpperBoundEnvelopeGuard(invariant=KinematicVelocityBarrier()),
+        UpperBoundEnvelopeGuard(invariant=TorqueSaturationBarrier()),
+    )
+    await _seeded(
+        backends,
+        *kinematic,
+        scalar_overrides={breached_invariant_id: _HEADROOM},
+    )
+    before = await backends.snapshot()
+
+    ctx = StageContext(
+        action="move_arm",
+        params={
+            "approach_distance_mm": 1.0,
+            "target_velocity_mm_s": 1.0,
+            "target_torque_nm": 1.0,
+        },
+        profile=Profile.FULL,
+    )
+    async with ReservationScope() as scope:
+        result = await run_pipeline(
+            [_PendingApproval(), *order_stages([KinematicBarrierTier(kinematic)])],
+            ctx,
+            profile=Profile.FULL,
+            scope=scope,
+        )
+
+    assert result.barrier_preview == BarrierPreview.FAIL
+    assert any(
+        v.code == "KINEMATIC_BARRIER_VIOLATED" for v in result.preview_violations
+    )
+    assert result.commits == ()
+    assert await backends.snapshot() == before

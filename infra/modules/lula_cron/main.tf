@@ -87,6 +87,18 @@ resource "kubernetes_cluster_role_v1" "lula_reader" {
     resources  = ["podmonitorings"]
     verbs      = ["get", "list"]
   }
+
+  rule {
+    api_groups = ["policy.linkerd.io"]
+    resources  = ["servers", "authorizationpolicies"]
+    verbs      = ["get", "list"]
+  }
+
+  rule {
+    api_groups = ["admissionregistration.k8s.io"]
+    resources  = ["validatingadmissionpolicies"]
+    verbs      = ["get", "list"]
+  }
 }
 
 resource "kubernetes_cluster_role_binding_v1" "lula_reader" {
@@ -112,8 +124,8 @@ resource "kubernetes_cluster_role_binding_v1" "lula_reader" {
   }
 }
 
-# Namespace-scoped Secret reader strictly inside var.namespace (required by
-# lula-validation-ia5.yaml; prevents reading linkerd-identity-issuer CA keys).
+# Least-privilege Secret reader scoped exclusively to gateway-secrets inside
+# var.namespace (prevents reading linkerd-identity-issuer CA keys or other Secrets).
 resource "kubernetes_role_v1" "lula_namespace_secrets_reader" {
   metadata {
     name      = "cage-lula-secrets-reader"
@@ -126,9 +138,10 @@ resource "kubernetes_role_v1" "lula_namespace_secrets_reader" {
   }
 
   rule {
-    api_groups = [""]
-    resources  = ["secrets"]
-    verbs      = ["get", "list"]
+    api_groups     = [""]
+    resources      = ["secrets"]
+    resource_names = ["gateway-secrets"]
+    verbs          = ["get"]
   }
 }
 

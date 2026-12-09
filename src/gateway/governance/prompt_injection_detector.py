@@ -62,13 +62,13 @@ from __future__ import annotations
 
 import logging
 import re
-import unicodedata
 from dataclasses import dataclass
 
 from src.gateway.governance.env_posture import (
     DeploymentRegionError,
     resolve_deployment_region,
 )
+from src.gateway.governance.scan_normalization import scan_projections
 
 logger = logging.getLogger("Gateway.Governance.PromptInjectionDetector")
 
@@ -118,17 +118,30 @@ def get_injection_citation(region: str | None = None) -> str:
                 ``resolve_deployment_region()``.
 
     Returns:
-        The regulatory authority citation string for the active region (or the
-        ISO 42001 A.9.2 citation if an explicit ``region`` argument is not in
-        ``INJECTION_CITATION``).
-    """
-    from src.gateway.governance.constants import (
-        INJECTION_CITATION,
-        INJECTION_CITATION_DEFAULT,
-    )
+        The regulatory authority citation string for the active region.
 
-    active_region = (region or _get_region()).strip().upper()
-    return INJECTION_CITATION.get(active_region, INJECTION_CITATION_DEFAULT)
+    Raises:
+        DeploymentRegionError: If the resolved or supplied region is invalid or unset.
+        RuntimeError: If no loaded citation exists for a supported region.
+    """
+    from src.gateway.governance.constants import INJECTION_CITATION
+    from src.gateway.governance.env_posture import SUPPORTED_REGIONS
+
+    active_region = region.strip().upper() if region is not None else _get_region()
+    if active_region not in SUPPORTED_REGIONS:
+        raise DeploymentRegionError(
+            f"get_injection_citation: {active_region!r} is not a supported region; "
+            f"expected one of {sorted(SUPPORTED_REGIONS)}"
+        )
+    if active_region not in INJECTION_CITATION:
+        logger.error(
+            "INJECTION_CITATION has no loaded entry for supported region %r",
+            active_region,
+        )
+        raise RuntimeError(
+            f"INJECTION_CITATION has no loaded entry for region {active_region!r}"
+        )
+    return INJECTION_CITATION[active_region]
 
 
 def _citation_for_log() -> str:
@@ -369,20 +382,6 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
-_INVISIBLE_SCAN_RE = re.compile(
-    r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f"
-    r"\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f"
-    r"\ufeff\uffa0\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
-)
-
-
-def _normalize_for_scan(text: str) -> str:
-    """Apply Unicode NFKC normalization and strip Cf/CGJ/Variation-Selector/Tag characters (KG-23)."""
-    stripped = _INVISIBLE_SCAN_RE.sub("", text)
-    nfkc = unicodedata.normalize("NFKC", stripped)
-    cleaned = _INVISIBLE_SCAN_RE.sub("", nfkc)
-    return "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
-
 
 # ---------------------------------------------------------------------------
 # InjectionResult — structured detection result
@@ -436,25 +435,25 @@ def detect_prompt_injection(text: str) -> InjectionResult:
     if not text:
         return InjectionResult(detected=False, pattern_matched=None, confidence=0.0)
 
-    normalized_text = _normalize_for_scan(text)
-
     # ------------------------------------------------------------------
-    # Stage 2 — Structural regex patterns (fail-fast on first match)
+    # Stage 2 — Structural regex patterns (fail-fast on first match),
+    # evaluated against every normalization projection (KG-23).
     # ------------------------------------------------------------------
-    for pattern_name, pattern in _INJECTION_PATTERNS:
-        if pattern.search(normalized_text):
-            logger.warning(
-                "🚨 Prompt injection detected: pattern=%s text_preview=%r "
-                "(citation=%s — blocking request)",
-                pattern_name,
-                text[:100],
-                _citation_for_log(),
-            )
-            return InjectionResult(
-                detected=True,
-                pattern_matched=pattern_name,
-                confidence=0.95,
-            )
+    for normalized_text in scan_projections(text, preserve_lines=True):
+        for pattern_name, pattern in _INJECTION_PATTERNS:
+            if pattern.search(normalized_text):
+                logger.warning(
+                    "🚨 Prompt injection detected: pattern=%s text_preview=%r "
+                    "(citation=%s — blocking request)",
+                    pattern_name,
+                    text[:100],
+                    _citation_for_log(),
+                )
+                return InjectionResult(
+                    detected=True,
+                    pattern_matched=pattern_name,
+                    confidence=0.95,
+                )
 
     # ------------------------------------------------------------------
     # Stage 2 did not match — return detected=False to defer to Stage 3
@@ -472,7 +471,7 @@ def get_injection_patterns() -> list[str]:
 
 
 def detect_indirect_injection(tool_name: str, response_text: str) -> InjectionResult:
-    """Detect indirect prompt injection in an MCP tool response (AI 600-1 §2.3).
+    """Detect indirect prompt injection in an MCP tool response (AI 600-1 §2.9).
 
     Alias for ``detect_prompt_injection`` scoped to tool response sanitisation.
     Called by ``governance_middleware.sanitize_mcp_tool_response()`` after every

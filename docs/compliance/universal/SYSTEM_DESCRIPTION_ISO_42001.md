@@ -23,7 +23,7 @@ The transition to Agentic AI represents a shift from deterministic software to p
 
 ## 3. CAGE Architecture & VSM Mapping
 
-**v3.0.1 System State (GO: 2026-08-28):** CAGE implements an **8-tier governance pipeline** (FTRA pre-pipeline boundary gate at Tier 0.5 plus in-pipeline tiers run by `run_pipeline()` in two phases — Phase 1 read-only: STPA → OPA → Agentic Confidence → Consensus → CausalGatekeeper; Phase 2 commit: CBF → Fiscal Limit Pre-Reservation) with a 10-node LangGraph StateGraph, 5 first-class decision primitives (`ALLOW`, `DENY`, `REQUIRE_APPROVAL`, `DEFER`, `NARROW`; the former `PAUSE` was removed 2026-10-01), Lua-atomic CBF, and strict replica verification. OPA Policy Evaluation runs in Phase 1, before the CBF barrier commits in Phase 2 (atomic Lua verify-and-commit). Under `CAGE_DEPLOYMENT_REGION=EU_ECB` only, a phase-1 `fria` jurisdiction tier (EU AI Act Art. 27, `FriaTier`) runs right after CausalGatekeeper. NeMo Guardrails (including the Aho-Corasick keyword scan) runs as a pre-pipeline screening layer, integrated into the gateway process (not a standalone sidecar). Sensitive data detection covers **15 PII entity types** via Presidio/spaCy. External CBF ledger reconciliation (POAM-023 / POAM-2026-038) is closed and operational via GCS WORM ledger + Cloud KMS signing with 300s TTL. All controls are ISO 42001 obligations active in every region; SR 26-2 MRM scope (CBF + DoWhy Phase 1) applies **US_FED only**.
+**v3.2.0 System State:** CAGE implements a **7-tier deterministic governance pipeline** (`ftra, stpa, opa, confidence, consensus, cbf, fiscal`, plus opt-in `causal` and regional `EU_ECB` `fria`, run via `run_pipeline()` in two phases — Phase 1 read-only before Phase 2 mutating commit barriers: `cbf` → `fiscal`) with 5 first-class decision primitives (`ALLOW`, `DENY`, `REQUIRE_APPROVAL`, `DEFER`, `NARROW`; the former `PAUSE` was removed 2026-10-01), Lua-atomic CBF, and strict replica verification. Sensitive data detection covers Presidio PII entities (`src/integrations/presidio/`) plus regex PII sanitization (`src/gateway/governance/pii_sanitizer.py`). External CBF ledger reconciliation (`POAM-023` / `POAM-2026-038`) is operational via GCS WORM ledger + Cloud KMS signing with 300s TTL. All controls are ISO 42001 obligations active in every region; SR 26-2 MRM scope applies **US_FED only**.
 
 We map the components of our Governance Graph to the **Viable System Model (VSM)**:
 
@@ -32,7 +32,6 @@ We map the components of our Governance Graph to the **Viable System Model (VSM)
 | **System 5** | **Policy**         | **System Prompts / Constitution** | Clause 5.2 (Policy)        |
 | **System 4** | **Intelligence**   | **Planner (Execution Analyst)**   | Clause 6.1 (Risk Planning) |
 | **System 3** | **Control**        | **Evaluator Agent**               | Clause 9.1 (Monitoring)    |
-| **System 2** | **Coordination**   | **Graph State / Schema**          | Clause 8 (Operation)       |
 | **System 2** | **Coordination**   | **Graph State / Schema**          | Clause 8 (Operation)       |
 | **System 1** | **Implementation** | **Executor (Governed Trader)**    | Clause 8 (Operation)       |
 
@@ -130,16 +129,16 @@ A `risk_score` approaching 1.0 indicates high hallucination risk. Confabulation 
 
 **Source:** [`src/gateway/governance/causal/gatekeeper.py`](../../../src/gateway/governance/causal/gatekeeper.py)
 
-The causal gatekeeper applies a marginal risk boundary to prevent trades whose causal effect estimate pushes the system into an unsafe region:
+The causal gatekeeper applies a marginal risk boundary to prevent trades whose estimated marginal causal effect exceeds the configured risk budget:
 
 ```
-(0.5 + β × amount / normalization_scale) > CAUSAL_LOCK_RISK_BOUNDARY
+(β × amount / normalization_scale) > CAUSAL_LOCK_RISK_BOUNDARY
 ```
 
-β is fitted per normalised unit of trade amount (`normalization_scale`, $10,000 for finance), so the scale cancels; on the finance synthetic telemetry the boundary trips at about $9,144.
+β is fitted per normalised unit of trade amount (`normalization_scale`, $10,000 for finance), so the scale cancels; on the finance synthetic telemetry the boundary trips at about $9,144 (`$9,143.93`).
 
 Named constants:
-- `CAUSAL_LOCK_RISK_BOUNDARY = 0.95`
+- `CAUSAL_LOCK_RISK_BOUNDARY = 0.45`
 - `CAUSAL_LOCK_P_VALUE_THRESHOLD = 0.05`
 - `CAUSAL_LOCK_PLACEBO_EFFECT_MAGNITUDE = 0.2` (risk score per normalised unit of treatment)
 
@@ -149,19 +148,19 @@ The `PlaceboTreatmentRefuter` runs 50 simulations on a row permutation of the tr
 
 **Source:** [`src/gateway/governance/routing_seal.py`](../../../src/gateway/governance/routing_seal.py)
 
-Every request traversing the governance gateway must carry a valid HMAC-SHA256 routing seal. The seal format is:
+Every tool actuation traversing the governance boundary must carry a valid KMS-signed v3 routing seal bound to the evidence record. The 4-tuple seal format is:
 
 ```
-<expire_ts_hex>.<action_slug>.<hmac_hex>
+<expire_ts_hex>.<action_slug>.<record_hash_hex>.<signature_hex>
 ```
 
-- **Algorithm:** HMAC-SHA256 keyed on `GOVERNANCE_SALT` (≥64 chars, fail-fast at startup)
+- **Algorithm:** Cloud KMS ECDSA-P256 asymmetric signature (`KMS_GOVERNANCE_KEY`, verified out-of-band by `kid` via `JWKS` / KMS public key; dev-only `SoftwareEd25519Provider` / local key in non-enforcing test harnesses)
 - **TTL:** 30 seconds (`expire_ts_hex` encodes the expiry Unix timestamp)
-- **Enforcement:** `CAGE_SEAL_ENFORCEMENT=enforce` required in production; `log` mode is prohibited
+- **Enforcement:** Single-use consumption via `verify_and_consume_seal()` in [`src/gateway/governance/routing_seal.py`](../../../src/gateway/governance/routing_seal.py) before `ActuatorRegistry` dispatch
 
 ### 5.6. Fiscal Limit Guard Parameters
 
-**Source:** [`src/gateway/governance/safety/resource_guard.py`](../../../src/gateway/governance/safety/resource_guard.py)
+**Source:** [`src/cage_finance/safety/fiscal_limit_guard.py`](../../../src/cage_finance/safety/fiscal_limit_guard.py)
 
 The `FiscalLimitGuard` enforces a hard daily spending cap using Redis atomic operations:
 

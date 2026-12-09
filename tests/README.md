@@ -116,9 +116,11 @@ marker** — this is enforced at collection time by a fail-closed guard in
 | `local` | Runs with **no network and no live service**. All I/O is faked (`fakeredis`, `respx`, `TestClient`, `monkeypatch`). | Default |
 | `partner_integration` | Runs against **live external partner sandboxes** (the partners in [`partner_harness.py`](../scripts/partner_harness.py)). Requires partner credentials. | `--run-partner-integration` or `make test-partner` |
 | `unit` | Scope is a single module/class in isolation. Additive to `local`. | Default |
-| `integration` | Requires a live service (GKE, OPA, Langfuse, Redis, vLLM). | `--run-integration` |
+| `integration` | Requires a live GKE cluster / `cage-deployment` ConfigMap (GKE, OPA, Langfuse, vLLM). | `--run-integration` |
+| `service_integration` | Non-GKE container/local-service suites (standalone OPA, Redis `--maxmemory-policy noeviction`, local LangGraph compose). | `--run-service-integration` |
+| `toolchain_integration` | Non-GKE local toolchain/CLI conformance suites (`provider_06` Node 22+ / `npm ci`). | `--run-toolchain-integration` |
 | `partner_integration` | Hits external partner APIs. Isolated from default integration tests. | `--run-partner-integration` / `--run-live-external` |
-| `live_external` | Hits a third-party partner API. Never combined with `integration`. | `--run-live-external` |
+| `live_external` | Hits a third-party partner or GCP API. Never combined with `integration`. | `--run-live-external` |
 | `chaos` | Fault injection / failover (e.g. Redis primary loss). | `--run-chaos` |
 | `load` | Locust load tests on dedicated infrastructure. | Dedicated CI job |
 | `e2e` | Live trade flow against a deployed gateway over the mesh (`tests/e2e/`). | `--run-e2e` / `make test-gke-e2e` |
@@ -148,7 +150,12 @@ marker** — this is enforced at collection time by a fail-closed guard in
 | `financial` | Finance domain plugin (`tests/cage_finance/`). |
 | `healthcare` | Healthcare domain plugin (`tests/cage_healthcare/`). |
 | `us_fed`, `eu_ecb`, `apac_mas` | Regional compliance posture. Hermetic tests run under the marked region; live tests run only against a deployment in that region (see [Deployment Region](#deployment-region)). |
+| `enforcing_posture` | Requires enforcing `CAGE_ENV` + `KMS_GOVERNANCE_KEY` (`is_enforcing() == True`, enabled via `--run-enforcing-posture`; see [Execution Posture](#execution-posture-orthogonal-to-selection--defaults-to-test)). |
 | `gke` | GKE target-specific tests requiring Kubernetes primitives or cluster port-forward tunnels. |
+| `covers` | Fail-closed reachability target (`"module:qualname"` or `"module:qualname#anchor"`) verified per-test against `coverage.py` `\|run` dynamic contexts by [`scripts/check_fail_closed_coverage.py`](../scripts/check_fail_closed_coverage.py). |
+| `covers_exempt` | Categorized exemption (`reason="<category>: <explanation>"`) for fail-closed discovery candidates with no measurable in-process Python source target (e.g. `non-src-target`, `subprocess-target`, `non-hermetic`, `negative-control`, `pure-model`, `omitted-source`). |
+
+`check_fail_closed_coverage.py` also enforces a detector-bound monotonic shadow-except ratchet against [`tests/.shadow-except-baseline`](.shadow-except-baseline): outcome-normalizing `try/except` pairs under `src/` and `packages/*/src/` (an earlier specific handler producing an equivalent terminal outcome to a subsequent shadowing catch-all or superclass handler) must stay at or below the tracked ceiling (`--list-shadow-excepts` to inspect, `--update-baseline` to monotonically lower under an unchanged `detector_sha256`, and `--recompute-baseline --reason "..."` only when the detector itself changes). The recorded baseline (`74`) represents **standing historical debt under a non-regression ratchet** — preventing new shadow-except pairs rather than committing to clear all historical items; any optional burn-down prioritizes `oscal_claim_cited` pairs (`33` pairs in modules cited on `read_back`-backed claims in [`compliance/oscal/evidence_claim_census.jsonl`](../compliance/oscal/evidence_claim_census.jsonl), where a dead narrow handler affects a published claim). Uncovered pairs split into two remediation classes tracked independently in `uncovered_breakdown`: `collapse_or_covers_pin` (`58`, clearable by collapsing redundant handlers or pinning the earlier handler with an anchored `@pytest.mark.covers("module:qualname#anchor")`) and `needs_structured_discriminator` (`16` prose-normalized pairs differentiated only by free-text `message`/`error` strings, which cannot be cleared or offset by `@pytest.mark.covers` pins and require a structured `code`/`failure_kind` discriminator or handler collapse).
 
 A facet marker **does not** make a test selectable by any CI gate. A test marked only
 `financial` or only `regression` will be rejected by the collection guard.
@@ -168,6 +175,43 @@ pytestmark = [pytest.mark.unit, pytest.mark.local]
 
 If the guard rejects your module, it will print the offending node IDs and the list of
 valid selection markers. Do not work around it by excluding the file from collection.
+
+### Execution Posture (orthogonal to selection — defaults to `test`)
+
+Execution posture (`CAGE_ENV`, resolved by [`resolve_posture()`](../src/gateway/governance/env_posture.py#L60) / [`is_enforcing()`](../src/gateway/governance/env_posture.py#L103)) is an **orthogonal axis** to both selection markers (`unit`, `local`, `integration`, …) and [Deployment Region](#deployment-region):
+
+| Axis | Answers | Default | Enforced by |
+|---|---|---|---|
+| **Selection marker** | Which CI lane runs this test? (mandatory — pick at least one) | _(none — fails collection)_ | `SELECTION_MARKERS` in [`tests/conftest.py`](conftest.py) |
+| **Deployment Region** | Under which jurisdiction's rules does this test run? | `US_FED` | [`fixtures/deployment_region.py`](fixtures/deployment_region.py) |
+| **Execution Posture** | Does `is_enforcing()` hold (`staging`/`prod`/`local`) or relax fallbacks (`test`/`dev`/`ci`)? | `test` (permissive / HMAC fallback) | `reset_kms_signer_for_tests` in [`tests/conftest.py`](conftest.py) |
+
+By default, the `autouse` `reset_kms_signer_for_tests` fixture resets `reset_governance_signer()`, forces `CAGE_ENV="test"`, and strips `KMS_GOVERNANCE_KEY` / `KMS_GOVERNANCE_PUBLIC_PEM` so hermetic suites run deterministically offline without GCP KMS credentials.
+
+Because posture is **not** a CI selection axis:
+- Never add an enforcing-posture marker (such as `enforcing_posture`) to `SELECTION_MARKERS` — an enforcing test still needs a selection marker (e.g. `[unit, local]` or `[integration]`) so CI lanes select it cleanly.
+- To test enforcing startup/runtime behavior instead of permissive fallbacks, opt in explicitly at runtime (via `--run-enforcing-posture` under enforcing `CAGE_ENV` + `KMS_GOVERNANCE_KEY`, paired with fail-loud `is_enforcing()` assertions at test start; see Criterion 2 / [`LOCAL_DEVELOPMENT_POSTURES.md`](../docs/guides/LOCAL_DEVELOPMENT_POSTURES.md) for how `CAGE_ENV` interacts with pytest).
+
+### CBF Ground-Truth & Strict-Mode Opt-Out Guard
+
+[`test_poam_291_cbf_optout_guard.py`](unit/test_poam_291_cbf_optout_guard.py) enforces an AST anti-regression guard (`validate_tests_cbf_optouts`) across `tests/` blocking new Control Barrier Function (CBF) strict-mode, ground-truth, and fence-epoch bypasses:
+
+| Prohibited pattern | Where forbidden | Exemptions allowed? |
+|---|---|---|
+| `requires_external_ground_truth=False` (kwarg or attribute write) | Everywhere in `tests/` | **Never** (zero exemptions permitted anywhere in `tests/`) |
+| `skip_epoch_seed=True` (kwarg) or importing/requesting offline [`make_cbf`](fixtures/cbf.py#L35) | Always in `tests/integration/`, `tests/e2e/`, `tests/live/`, and [`test_stream_invariants_oracle.py`](test_stream_invariants_oracle.py); banned elsewhere unless listed | Unit-only legacy bijection in [`EXEMPT_OPTOUTS`](unit/test_poam_291_cbf_optout_guard.py#L47) |
+| `_CBF_STRICT_MODE = False` (`Assign`, `AnnAssign`, `patch`/`monkeypatch`, or `CAGE_CBF_STRICT_MODE=false`) | Always in `tests/integration/`, `tests/e2e/`, `tests/live/`, and [`test_stream_invariants_oracle.py`](test_stream_invariants_oracle.py); banned elsewhere unless listed | Unit-only legacy bijection in [`EXEMPT_OPTOUTS`](unit/test_poam_291_cbf_optout_guard.py#L47) |
+
+**Why this guard exists:** Disabling external ground truth verification, fence-epoch initialization, or strict CBF enforcement lets tests pass when `RECONCILER_KMS_KEY`, reconciler snapshot signatures, or `safety:fence_epoch` wiring are broken or omitted — masking startup/runtime enforcement gaps that fail closed in staging and production (`POAM-2026-291`).
+
+**Exemption-bijection rule (unit tests only):** Existing unit-test uses of `skip_epoch_seed=True` and `_CBF_STRICT_MODE=False` are pinned in [`EXEMPT_OPTOUTS`](unit/test_poam_291_cbf_optout_guard.py#L47) as an exact `(rel_path, qualname, kind) -> rationale` bijection (`>= 20`-char rationale, zero stale entries permitted). Do **not** add new opt-outs or exemptions for integration/E2E/live tests or `requires_external_ground_truth=False` (the guard rejects them even if added to `EXEMPT_OPTOUTS`).
+
+**What to do instead (seed a signed reconciler snapshot):**
+1. Seed `safety:fence_epoch` (and `safety:fence_epoch_hwm`) on your sync Redis / `fakeredis` client before constructing [`ControlBarrierFunction`](../src/gateway/governance/safety/cbf_engine.py).
+2. Create an asymmetric reconciler signer (e.g. `KMSGovernanceSigner(provider=SoftwareEd25519Provider(key_id=RECONCILER_KID))`) distinct from any gateway seal `kid` (`trust.snapshot_signing_payload(...)` + `trust.build_reconciler_verifier({kid: signer.get_public_key_pem()})`), and publish/reconcile a signed snapshot (e.g. via `GroundTruthReconciler.reconcile(...)` or `ReconciliationResult`).
+3. Keep `requires_external_ground_truth` at its default (`True`) and construct the barrier directly instead of calling [`make_cbf`](fixtures/cbf.py#L35).
+
+See [`test_reconciler_trust.py`](test_reconciler_trust.py#L46-L80) for the minimal unit helper (`_signer`, `_signed_snapshot`, `_verifier_for`) and [`test_advisor_proxy_e2e_invariants.py`](integration/test_advisor_proxy_e2e_invariants.py#L863-L962) for the full E2E setup (`safety:fence_epoch` + `GroundTruthReconciler` + [`test_stream_invariants_oracle.py`](test_stream_invariants_oracle.py#L560)).
 
 ### Deployment Region
 
@@ -302,7 +346,8 @@ Port-forward logs are written to `/tmp/pf-*.log`.
 | `test_pii_integration.py`             | `unit`                     | Presidio PII detection regression guard (PII-004)                  |
 | `test_ontology.py`                    | `unit`                     | STPA UCA ontology validation                                       |
 | `test_compliance_bridge.py`           | `unit`                     | OSCAL YAML parsing, Pydantic models, FastAPI endpoints             |
-| `test_trade_governance_rego.py`       | `unit`                     | `finance_policy.rego` RBAC rule evaluation                         |
+| `test_trade_governance_rego.py`       | `unit` / `local`           | `trade_governance.rego` mocked payload and DA-03 OPA CLI checks    |
+| `test_trade_governance_rego_live.py`  | `service_integration`      | `trade_governance.rego` live OPA REST API RBAC and fail-closed checks |
 | `test_config_manager.py`              | `unit`                     | `ConfigManager` env var resolution                                 |
 | `test_redis_config.py`                | `unit`                     | `AsyncRedisClient` configuration and failover behavior             |
 | `test_pipeline_compilation.py`        | `unit`                     | KFP v2 Green-Stack pipeline compilation                            |

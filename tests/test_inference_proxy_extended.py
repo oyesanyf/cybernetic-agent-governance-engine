@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import fakeredis.aioredis
 import httpx
 import pytest
 
@@ -203,10 +204,13 @@ def proxy_deps(monkeypatch):
     monkeypatch.setattr(
         "src.gateway.governance.evidence.stream._evidence_sink", evidence_sink
     )
-    monkeypatch.setattr(_mod.inference_app.state, "redis", None, raising=False)
+    quarantine_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(
+        _mod.inference_app.state, "redis", quarantine_redis, raising=False
+    )
     monkeypatch.setattr(
         "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
-        None,
+        quarantine_redis,
     )
 
     yield {
@@ -644,6 +648,10 @@ async def test_streaming_request_returns_event_stream(proxy_deps):
     assert "text/event-stream" in resp.headers.get("content-type", "")
 
 
+@pytest.mark.covers(
+    "src.gateway.server.inference_proxy:_stream_vllm#if resp.status_code >= 400:",
+    "src.gateway.server.inference_proxy:chat_completions#except UpstreamStreamingBackendError as exc:",
+)
 @pytest.mark.asyncio
 async def test_streaming_upstream_4xx_yields_error_event(proxy_deps):
     """When vLLM streaming returns 4xx, an SSE error event is yielded and quota is rolled back."""
@@ -760,6 +768,9 @@ async def test_agent_id_from_spiffe_cert_used_for_quota(proxy_deps):
     )
 
 
+@pytest.mark.covers(
+    'src.gateway.server.inference_proxy:chat_completions#"authentication_required"',
+)
 @pytest.mark.asyncio
 async def test_missing_spiffe_certificate_fails_closed(monkeypatch):
     """Requests without Linkerd l5d-client-id are rejected with 401."""
@@ -887,9 +898,12 @@ async def test_stream_vllm_yields_chunks_on_success():
     assert collected == chunks
 
 
+@pytest.mark.covers(
+    "src.gateway.server.inference_proxy:_stream_vllm#raise UpstreamStreamingBackendError",
+)
 @pytest.mark.asyncio
-async def test_stream_vllm_emits_error_event_on_4xx():
-    """_stream_vllm emits a single error SSE event when backend returns 4xx."""
+async def test_stream_vllm_raises_typed_error_on_4xx():
+    """_stream_vllm raises UpstreamStreamingBackendError out-of-band when backend returns >= 400."""
 
     async def _empty_aiter():
         return
@@ -907,19 +921,26 @@ async def test_stream_vllm_emits_error_event_on_4xx():
     mock_client = MagicMock(spec=httpx.AsyncClient)
     mock_client.stream = MagicMock(return_value=fake_cm)
 
+    import uuid
+
     import src.gateway.server.inference_proxy as _mod
 
     with patch.object(_mod, "_get_http_client", return_value=mock_client):
-        from src.gateway.server.inference_proxy import _stream_vllm
+        from src.gateway.server.inference_proxy import (
+            UpstreamStreamingBackendError,
+            _stream_vllm,
+        )
 
-        collected: list[bytes] = []
-        async for chunk in _stream_vllm(
-            "http://fake/chat/completions", {"model": "m"}, "key"
-        ):
-            collected.append(chunk)
+        with pytest.raises(UpstreamStreamingBackendError) as exc_info:
+            async for _chunk in _stream_vllm(
+                "http://fake/chat/completions", {"model": "m"}, "key"
+            ):
+                pass
 
-    assert len(collected) == 1
-    assert b"vLLM backend error 503" in collected[0]
+    assert exc_info.value.upstream_status == 503
+    assert (
+        str(uuid.UUID(exc_info.value.correlation_id)) == exc_info.value.correlation_id
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1019,7 +1040,7 @@ async def test_output_filter_exception_triggers_quota_rollback(proxy_deps, monke
 
     quota_proxy.rollback_step.assert_awaited_once_with(
         "cage-advisor-sa.governance-stack.serviceaccount.identity.linkerd.cluster.local",
-        reserved_tokens=250,
+        reserved_tokens=252,
     )
 
 
@@ -1052,6 +1073,9 @@ async def test_inference_client_generate_extra_headers_not_duplicated():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.covers(
+    "src.gateway.server.inference_proxy:chat_completions#INFERENCE_BACKEND_NONE",
+)
 @pytest.mark.asyncio
 async def test_none_backend_returns_503_before_rails_or_upstream(
     proxy_deps, monkeypatch
@@ -1077,6 +1101,10 @@ async def test_none_backend_returns_503_before_rails_or_upstream(
     proxy_deps["http_client"].post.assert_not_awaited()
 
 
+@pytest.mark.covers(
+    "src.gateway.server.inference_proxy:_resolve_backend_url#raise InferenceBackendUnavailable(",
+    "src.gateway.server.inference_proxy:chat_completions#except InferenceBackendUnavailable as exc:",
+)
 @pytest.mark.asyncio
 async def test_missing_backend_url_returns_503_and_rolls_back_quota(
     proxy_deps, monkeypatch
@@ -1283,3 +1311,90 @@ async def test_chat_span_exports_no_message_or_response_content(
     assert raw.attributes["gen_ai.request.model"] == "test-model"
     assert leaks(raw_spans, _PROMPT_CANARY, _RESPONSE_CANARY) == []
     assert leaks(capture.exported_spans(), _PROMPT_CANARY, _RESPONSE_CANARY) == []
+
+
+# ---------------------------------------------------------------------------
+# Passive, read-only X-Cage-Tokens-Remaining header on 200 OK responses
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_200_ok_response_includes_tokens_remaining_header(proxy_deps):
+    """Non-streaming 200 OK responses carry passive X-Cage-Tokens-Remaining header."""
+    from src.gateway.governance.token_quota_proxy import QuotaCheckResult
+
+    app = proxy_deps["app"]
+    quota_proxy = proxy_deps["quota_proxy"]
+    quota_proxy.check_and_increment = AsyncMock(
+        return_value=QuotaCheckResult(
+            allowed=True,
+            agent_id="agent-1",
+            step_count=2,
+            accumulated_tokens=15_000,
+            step_quota_max=12,
+            token_quota_max=100_000,
+            block_reason=None,
+            session_ttl=3600,
+        )
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.post("/v1/chat/completions", json=_chat_body())
+
+    assert resp.status_code == 200
+    assert resp.headers.get("X-Cage-Tokens-Remaining") == "85000"
+
+
+@pytest.mark.asyncio
+async def test_streaming_200_ok_response_includes_tokens_remaining_header(proxy_deps):
+    """Streaming 200 OK responses also carry passive X-Cage-Tokens-Remaining header."""
+    from src.gateway.governance.token_quota_proxy import QuotaCheckResult
+
+    app = proxy_deps["app"]
+    mod = proxy_deps["module"]
+    quota_proxy = proxy_deps["quota_proxy"]
+    quota_proxy.check_and_increment = AsyncMock(
+        return_value=QuotaCheckResult(
+            allowed=True,
+            agent_id="agent-stream",
+            step_count=1,
+            accumulated_tokens=4_000,
+            step_quota_max=12,
+            token_quota_max=50_000,
+            block_reason=None,
+            session_ttl=3600,
+        )
+    )
+
+    sse_chunks = [
+        b'data: {"choices": [{"delta": {"content": "Hello"}}]}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+
+    async def _fake_aiter_bytes():
+        for chunk in sse_chunks:
+            yield chunk
+
+    fake_stream_resp = MagicMock()
+    fake_stream_resp.status_code = 200
+    fake_stream_resp.aiter_bytes = _fake_aiter_bytes
+    fake_stream_resp.aread = AsyncMock(return_value=b"")
+
+    fake_cm = MagicMock()
+    fake_cm.__aenter__ = AsyncMock(return_value=fake_stream_resp)
+    fake_cm.__aexit__ = AsyncMock(return_value=False)
+
+    stream_client = MagicMock(spec=httpx.AsyncClient)
+    stream_client.is_closed = False
+    stream_client.stream = MagicMock(return_value=fake_cm)
+    mod._get_http_client = lambda: stream_client
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.post("/v1/chat/completions", json=_chat_body(stream=True))
+
+    assert resp.status_code == 200
+    assert resp.headers.get("X-Cage-Tokens-Remaining") == "46000"

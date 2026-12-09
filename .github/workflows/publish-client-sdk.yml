@@ -35,9 +35,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "latest"
 
@@ -105,41 +106,36 @@ jobs:
           EOF
 
       - name: Verify cage-client SDK sync
-        run: python3 scripts/check_client_sdk_sync.py --verbose
+        env:
+          GIT_REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$GIT_REF" == refs/tags/client-v* ]]; then
+            python3 scripts/check_client_sdk_sync.py --verbose --cutting-release-tag "$REF_NAME"
+          else
+            python3 scripts/check_client_sdk_sync.py --verbose
+          fi
 
       - name: Verify cage-conformance proof sync
-        run: python3 scripts/check_conformance_sync.py
-
-      - name: Build CAGE Client SDK Wheel & Sdist
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/client-v')
+        env:
+          GIT_REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          cd packages/cage-client
-          rm -rf dist
-          uv build
+          if [[ "$GIT_REF" == refs/tags/conformance-v* ]]; then
+            python3 scripts/check_conformance_sync.py --cutting-release-tag "$REF_NAME"
+          else
+            python3 scripts/check_conformance_sync.py
+          fi
 
-      - name: Build CAGE Conformance Verifier Wheel & Sdist
+      - name: Build CAGE Client SDK Wheel & Sdist (Two-Phase Smoke)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/client-v')
+        run: bash scripts/smoke_test_client_wheel.sh
+
+      - name: Build CAGE Conformance Verifier Wheel & Sdist (Two-Phase Smoke)
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/conformance-v')
         env:
           COMMIT_SHA: ${{ github.sha }}
-        run: |
-          cd packages/cage-conformance
-          rm -rf dist
-          uv build
-          CONF_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          SDIST_VENV="$(mktemp -d)/sdist-venv"
-          uv venv "$SDIST_VENV"
-          uv pip install --python "$SDIST_VENV/bin/python" --no-deps dist/cage_conformance-"${CONF_VERSION}".tar.gz
-          "$SDIST_VENV/bin/cage-conformance" --version | grep -Fx "${CONF_VERSION}"
-          "$SDIST_VENV/bin/cage-conformance" verify \
-            --trace src/cage_conformance/vectors/trace_v1.json \
-            --provider-id cage-conformance-sdist-smoke \
-            --adapter-author-org "Google LLC" \
-            --counterparty-org "Google LLC" \
-            --adapter-version "$CONF_VERSION" \
-            --adapter-commit "${COMMIT_SHA::12}" \
-            --runner-org "Google LLC" \
-            --runner-identity "publish-client-sdk@github-actions"
-          rm -rf "$(dirname "$SDIST_VENV")"
+        run: bash scripts/smoke_test_conformance_wheel.sh
 
       - name: Log in to GitHub Container Registry (GHCR)
         if: >-
@@ -177,19 +173,13 @@ jobs:
         run: |
           CONF_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("packages/cage-conformance/pyproject.toml", "rb"))["project"]["version"])')
           CONF_IMAGE="ghcr.io/google/cybernetic-agent-governance-engine/cage-conformance"
-          cat > packages/cage-conformance/Dockerfile.pkg <<'EOF'
-          FROM python:3.12-slim
-          LABEL org.opencontainers.image.title="cage-conformance"
-          LABEL org.opencontainers.image.description="Standalone Conformance Verifier for CAGE Governance Traces, Evidence Streams, and Partner Endpoints"
-          LABEL org.opencontainers.image.source="https://github.com/google/cybernetic-agent-governance-engine"
-          LABEL org.opencontainers.image.licenses="Apache-2.0"
-          COPY dist/ /dist/
-          RUN pip install --no-cache-dir --no-deps /dist/*.whl
-          USER 65532:65532
-          ENTRYPOINT ["cage-conformance"]
-          EOF
-          docker build -f packages/cage-conformance/Dockerfile.pkg -t "${CONF_IMAGE}:${CONF_VERSION}" -t "${CONF_IMAGE}:latest" packages/cage-conformance
-          rm -f packages/cage-conformance/Dockerfile.pkg
+          docker build \
+            -f packages/cage-conformance/Dockerfile \
+            --build-arg "CONF_VERSION=${CONF_VERSION}" \
+            --build-arg "COMMIT_SHA=${COMMIT_SHA}" \
+            -t "${CONF_IMAGE}:${CONF_VERSION}" \
+            -t "${CONF_IMAGE}:latest" \
+            packages/cage-conformance
           docker run --rm "${CONF_IMAGE}:${CONF_VERSION}" --version | grep -Fx "${CONF_VERSION}"
           docker run --rm \
             -v "$PWD/packages/cage-conformance/src/cage_conformance/vectors:/vectors:ro" \
@@ -202,9 +192,39 @@ jobs:
             --adapter-commit "${COMMIT_SHA::12}" \
             --runner-org "Google LLC" \
             --runner-identity "publish-client-sdk@github-actions"
+          TRIVY_VERSION="0.69.3"
+          TRIVY_SHA256="1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 5 --retry-connrefused \
+            -o "${RUNNER_TEMP}/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  ${RUNNER_TEMP}/trivy.tar.gz" | sha256sum -c -
+          sudo tar -xzf "${RUNNER_TEMP}/trivy.tar.gz" -C /usr/local/bin trivy
+          rm -f "${RUNNER_TEMP}/trivy.tar.gz"
+          trivy image \
+            --format cyclonedx \
+            --output sbom-cage-conformance.cdx.json \
+            "${CONF_IMAGE}:${CONF_VERSION}"
+          trivy image \
+            --format table \
+            --severity CRITICAL,HIGH \
+            --ignore-unfixed \
+            --ignorefile .trivyignore \
+            --show-suppressed \
+            --exit-code 1 \
+            "${CONF_IMAGE}:${CONF_VERSION}"
           docker push "${CONF_IMAGE}:${CONF_VERSION}"
           docker push "${CONF_IMAGE}:latest"
 
+      - name: Upload cage-conformance SBOM artifact
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/conformance-v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-cage-conformance-${{ github.sha }}
+          path: sbom-cage-conformance.cdx.json
+          retention-days: 90
+
+      # Intentionally disabled: PYPI_TRUSTED_PUBLISHING_ENABLED is left unset by policy
+      # (see SECURITY.md § Package Distribution Channels — GitHub Releases & GHCR only).
       - name: Publish cage-client to PyPI (OIDC Trusted Publishing)
         if: vars.PYPI_TRUSTED_PUBLISHING_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/client-v')
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

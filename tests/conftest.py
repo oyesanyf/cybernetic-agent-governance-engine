@@ -38,8 +38,11 @@ Integration tests require live Kubernetes services.  Start them with:
     ./setup_test_env.sh
 """
 
+import json
 import logging
 import os
+import sys
+from pathlib import Path
 
 # Set test environment defaults BEFORE any application imports
 os.environ.setdefault("CAGE_ENV", "test")
@@ -64,13 +67,45 @@ os.environ.setdefault(
     "cage-advisor-sa.governance-stack.serviceaccount.identity.linkerd.cluster.local",
 )
 
+# Force tldextract onto its bundled .tld_set_snapshot (suffix_list_urls=(),
+# cache_dir=None) across all xdist workers before any test imports Presidio
+# EmailRecognizer directly (POAM-2026-248).
+try:
+    from src.integrations.presidio.redactor import configure_offline_tldextract
+
+    configure_offline_tldextract()
+except ImportError:
+    pass
+
 import pytest
 
+from scripts.live_execution_provenance import (
+    GcpIdentityGuardError,
+    assert_scoped_service_account,
+    build_live_execution_provenance,
+)
+from tests.fixtures.cli_guard import (
+    ActiveCliBlocker,
+    guard_subprocess_env,
+    init_session_blocker,
+    is_cli_command,
+    targets_host_cli_dir,
+)
 from tests.fixtures.deployment_region import REGION_MARKERS
+from tests.fixtures.docker_guard import DOCKER_GUARD_SPEC
 from tests.fixtures.dotenv_guard import (
     reachable_dotenv_files,
     refusal,
     search_starts,
+)
+from tests.fixtures.enforcing_posture import (
+    ENFORCING_POSTURE_FLAG,
+    ENFORCING_POSTURE_MARKER,
+    EnforcingPostureContractError,
+    assert_enforcing_posture_active,
+    is_enforcing_posture_cli_enabled,
+    manage_signer_posture,
+    validate_enforcing_posture_configure,
 )
 from tests.fixtures.gateway_url_guard import (
     GATEWAY_URL_ENV_VAR,
@@ -78,6 +113,12 @@ from tests.fixtures.gateway_url_guard import (
 )
 from tests.fixtures.gateway_url_guard import (
     refusal as gateway_url_refusal,
+)
+from tests.fixtures.gcloud_guard import GCLOUD_GUARD_SPEC
+from tests.fixtures.macos_live_guard import (
+    active_darwin_live_flags,
+    assert_macos_live_item_allowed,
+    assert_macos_live_session_allowed,
 )
 from tests.fixtures.selection_flags import applied_marker_names
 
@@ -182,9 +223,48 @@ for _ns in _OTLP_LOGGER_NAMESPACES:
 
 # ── Default environment values ────────────────────────────────────────────────
 
+_LIVE_PROVENANCE = pytest.StashKey[dict[str, object] | None]()
+
+
+def _verify_live_gcp_identity_and_record_provenance(config: pytest.Config) -> None:
+    """Assert scoped SA identity and record workstation disclosure for live runs."""
+    if hasattr(config, "workerinput") or bool(
+        config.getoption("--collect-only", default=False)
+    ):
+        return
+    live_flags = active_darwin_live_flags(config)
+    if not live_flags:
+        return
+    is_macos = sys.platform == "darwin"
+    try:
+        adc_status, gcloud_status = assert_scoped_service_account(
+            require_adc=is_macos,
+            require_gcloud=is_macos,
+        )
+    except GcpIdentityGuardError as exc:
+        raise pytest.UsageError(str(exc)) from exc
+
+    provenance = build_live_execution_provenance(
+        live_flags=live_flags,
+        adc_status=adc_status,
+        gcloud_status=gcloud_status,
+    )
+    config.stash[_LIVE_PROVENANCE] = provenance
+    provenance_out = os.environ.get("CAGE_LIVE_PROVENANCE_OUT", "").strip()
+    if provenance_out:
+        out_path = Path(provenance_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+
 
 def pytest_configure(config: pytest.Config) -> None:
     """Set environment variable defaults that tests expect."""
+    # Fail closed on non-live / non-cluster macOS runs and personal user creds first.
+    assert_macos_live_session_allowed(config)
+    _verify_live_gcp_identity_and_record_provenance(config)
+
     # Before anything else: no .env file or GATEWAY_URL may reach a hermetic session.
     _refuse_reachable_dotenv(config)
     _refuse_hermetic_gateway_url(config)
@@ -239,16 +319,11 @@ def pytest_configure(config: pytest.Config) -> None:
         "cage-advisor-sa.governance-stack.serviceaccount.identity.linkerd.cluster.local",
     )
 
-    # For integration tests against staging/production with real KMS, preserve KMS credentials
-    # Only remove KMS credentials for unit tests (when CAGE_ENV=test and not running integration tests)
+    # Preserve KMS credentials only when explicitly opted into live integration
+    # (--run-integration) or enforcing posture (--run-enforcing-posture) under an
+    # enforcing CAGE_ENV; otherwise strip KMS keys for HMAC unit fallback.
     _is_integration_run = config.getoption("--run-integration", default=False)
-    _cage_env = os.environ.get("CAGE_ENV", "test").lower()
-    _needs_real_kms = _is_integration_run and _cage_env not in (
-        "test",
-        "dev",
-        "development",
-        "ci",
-    )
+    _needs_real_kms = validate_enforcing_posture_configure(config)
 
     if not _needs_real_kms:
         # Remove KMS credentials to force HMAC fallback mode for unit tests
@@ -314,6 +389,98 @@ def assert_hermetic_gateway_url_unset(request: pytest.FixtureRequest):
         )
 
 
+_HERMETIC_CLI_GUARD_SPECS = (GCLOUD_GUARD_SPEC, DOCKER_GUARD_SPEC)
+
+
+@pytest.fixture(scope="session")
+def _hermetic_cli_blockers(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[ActiveCliBlocker, ...]:
+    """Session blocker shims and sentinel logs for hermetic host-CLI gating."""
+    root = tmp_path_factory.mktemp("hermetic_cli_guard")
+    return tuple(init_session_blocker(root, spec) for spec in _HERMETIC_CLI_GUARD_SPECS)
+
+
+@pytest.fixture(autouse=True)
+def guard_hermetic_cli(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    _hermetic_cli_blockers: tuple[ActiveCliBlocker, ...],
+):
+    """Fail closed if a hermetic test invokes host ``gcloud`` or ``docker`` without opt-in."""
+    if is_live_session(request.config):
+        yield
+        return
+
+    import inspect
+    import subprocess
+
+    guard_states = tuple(
+        (
+            blocker,
+            request.node.get_closest_marker(blocker.spec.opt_in_marker) is not None,
+        )
+        for blocker in _hermetic_cli_blockers
+    )
+    for blocker, _ in guard_states:
+        blocker.sentinel_log.write_text("", encoding="utf-8")
+
+    orig_init = subprocess.Popen.__init__
+    sig = inspect.signature(orig_init)
+
+    def _guarded_popen_init(self, *pargs, **kwargs):
+        bound = sig.bind_partial(self, *pargs, **kwargs)
+        args_val = bound.arguments.get("args")
+        executable_val = bound.arguments.get("executable")
+        shell_val = bool(bound.arguments.get("shell", False))
+        current_env = bound.arguments.get("env")
+
+        for blocker, opted_in in guard_states:
+            spec = blocker.spec
+            if not opted_in:
+                if is_cli_command(
+                    args_val, spec.basenames, executable_val, shell=shell_val
+                ):
+                    raise spec.error_type(
+                        spec.direct_refusal_formatter(request.node.nodeid, args_val)
+                    )
+            elif spec.block_host_when_opted_in and targets_host_cli_dir(
+                args_val,
+                executable_val,
+                blocker.host_dirs,
+                spec.basenames,
+                shell=shell_val,
+            ):
+                raise spec.error_type(
+                    spec.direct_refusal_formatter(request.node.nodeid, args_val)
+                )
+            current_env = guard_subprocess_env(
+                current_env,
+                blocker_dir=blocker.blocker_dir,
+                opted_in=opted_in,
+                host_dirs=blocker.host_dirs,
+                block_host_when_opted_in=spec.block_host_when_opted_in,
+            )
+
+        bound.arguments["env"] = current_env
+        return orig_init(*bound.args, **bound.kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", _guarded_popen_init)
+    yield
+    failures: list[str] = []
+    for blocker, _ in guard_states:
+        recorded = (
+            blocker.sentinel_log.read_text(encoding="utf-8").strip()
+            if blocker.sentinel_log.exists()
+            else ""
+        )
+        if recorded:
+            blocker.sentinel_log.write_text("", encoding="utf-8")
+            failures.append(blocker.spec.shim_block_formatter(recorded))
+    if failures:
+        pytest.fail(f"Hermetic test {request.node.nodeid}: " + "\n".join(failures))
+
+
 def _setdefault(key: str, value: str) -> None:
     """Set an env var only when it is not already present or is a placeholder or cluster-internal."""
     current = os.environ.get(key)
@@ -327,45 +494,63 @@ def _setdefault(key: str, value: str) -> None:
         os.environ[key] = value
 
 
-# ── KMS signer reset for HMAC fallback in tests ────────────────────────────────
+# ── Signer reset & conditional enforcing posture contract ──────────────────────
 
 
 @pytest.fixture(autouse=True)
-def reset_kms_signer_for_tests():
-    """Reset the KMS signer singleton before each test to ensure HMAC fallback mode.
+def reset_kms_signer_for_tests(request: pytest.FixtureRequest):
+    """Unconditionally reset the KMS signer singleton before/after every test.
 
-    This fixture runs automatically for every test to ensure the signer is
-    properly initialized in test environment (HMAC fallback when KMS unavailable).
+    Only the target posture is conditional: by default, force ``CAGE_ENV="test"``
+    and strip KMS keys for HMAC fallback; when ``--run-enforcing-posture`` is
+    active, preserve the caller's enforcing posture and KMS config.
+
+    Never skip ``reset_governance_signer()`` when preserving enforcing posture:
+    unconditional pre/post singleton resets are what keep the full suite
+    order-independent on reused xdist workers even when prior tests toggle
+    ``CAGE_ENV`` or install custom KMS/HMAC signers.
     """
-    # Save original values
-    orig_cage_env = os.environ.get("CAGE_ENV")
-    orig_kms_key = os.environ.get("KMS_GOVERNANCE_KEY")
-    orig_kms_pem = os.environ.get("KMS_GOVERNANCE_PUBLIC_PEM")
-
-    # Set test environment and remove KMS credentials to force HMAC fallback
-    os.environ["CAGE_ENV"] = "test"
-    os.environ.pop("KMS_GOVERNANCE_KEY", None)
-    os.environ.pop("KMS_GOVERNANCE_PUBLIC_PEM", None)
-
-    # Reset the signer singleton
     from src.gateway.governance.kms_signer import reset_governance_signer
 
-    reset_governance_signer()
+    preserve_enforcing = is_enforcing_posture_cli_enabled(request.config)
+    with manage_signer_posture(
+        preserve_enforcing=preserve_enforcing,
+        environ=os.environ,
+        reset_signer=reset_governance_signer,
+    ):
+        yield
 
-    yield
 
-    # Restore original values
-    if orig_cage_env is not None:
-        os.environ["CAGE_ENV"] = orig_cage_env
-    else:
-        os.environ.pop("CAGE_ENV", None)
-    if orig_kms_key is not None:
-        os.environ["KMS_GOVERNANCE_KEY"] = orig_kms_key
-    if orig_kms_pem is not None:
-        os.environ["KMS_GOVERNANCE_PUBLIC_PEM"] = orig_kms_pem
+def _fail_unless_enforcing_posture(node: pytest.Item, *, require_always: bool) -> None:
+    try:
+        assert_enforcing_posture_active(
+            nodeid=node.nodeid,
+            markers=applied_marker_names(node),
+            environ=os.environ,
+            require_always=require_always,
+        )
+    except EnforcingPostureContractError as exc:
+        pytest.fail(str(exc), pytrace=False)
 
-    # Reset again after test to ensure clean state
-    reset_governance_signer()
+
+@pytest.fixture
+def require_enforcing_posture(
+    request: pytest.FixtureRequest,
+    reset_kms_signer_for_tests: None,
+) -> None:
+    """Explicit fixture asserting ``is_enforcing()`` is True at test start."""
+    del reset_kms_signer_for_tests
+    _fail_unless_enforcing_posture(request.node, require_always=True)
+
+
+@pytest.fixture(autouse=True)
+def verify_enforcing_posture_contract(
+    request: pytest.FixtureRequest,
+    reset_kms_signer_for_tests: None,
+) -> None:
+    """Companion guard: fail loudly if an @enforcing_posture item starts non-enforcing."""
+    del reset_kms_signer_for_tests
+    _fail_unless_enforcing_posture(request.node, require_always=False)
 
 
 # ── ControlRegistry region isolation ───────────────────────────────────────────
@@ -568,7 +753,19 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--run-integration",
         action="store_true",
         default=False,
-        help="Run tests marked with @pytest.mark.integration (require live services).",
+        help="Run tests marked with @pytest.mark.integration (require a live GKE cluster / cage-deployment ConfigMap).",
+    )
+    parser.addoption(
+        "--run-service-integration",
+        action="store_true",
+        default=False,
+        help="Run non-GKE container/service tests marked with @pytest.mark.service_integration (OPA, Redis, LangGraph compose).",
+    )
+    parser.addoption(
+        "--run-toolchain-integration",
+        action="store_true",
+        default=False,
+        help="Run local toolchain tests marked with @pytest.mark.toolchain_integration (e.g. Node 22+ / npm CLI).",
     )
     parser.addoption(
         "--run-live-external",
@@ -593,6 +790,15 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         default=False,
         help="Run live end-to-end tests marked with @pytest.mark.e2e (require a deployed gateway).",
+    )
+    parser.addoption(
+        ENFORCING_POSTURE_FLAG,
+        action="store_true",
+        default=False,
+        help=(
+            "Preserve enforcing CAGE_ENV and KMS credentials instead of forcing CAGE_ENV=test / "
+            "HMAC fallback, enabling @pytest.mark.enforcing_posture tests."
+        ),
     )
     parser.addoption(
         "--cage-namespace",
@@ -621,13 +827,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 # aborts collection rather than disappearing from the gate.
 #
 # Additive facet markers (`slow`, `regression`, `red_team`, `layer_isolation`,
-# `financial`, `healthcare`, `us_fed`, `eu_ecb`, `apac_mas`) deliberately do NOT
-# appear here: they qualify a test, they do not make it selectable by a CI gate.
+# `financial`, `healthcare`, `us_fed`, `eu_ecb`, `apac_mas`, `enforcing_posture`)
+# deliberately do NOT appear here: they qualify a test, they do not make it
+# selectable by a CI gate.
 SELECTION_MARKERS: frozenset[str] = frozenset(
     {
         "unit",
         "local",
         "integration",
+        "service_integration",
+        "toolchain_integration",
         "load",
         "chaos",
         "live_external",
@@ -688,10 +897,13 @@ def _assert_selection_markers(items: list[pytest.Item]) -> None:
 
 _LIVE_SUITE_MARKER_FLAGS: tuple[tuple[str, str], ...] = (
     ("integration", "--run-integration"),
+    ("service_integration", "--run-service-integration"),
+    ("toolchain_integration", "--run-toolchain-integration"),
     ("live_external", "--run-live-external"),
     ("partner_integration", "--run-partner-integration"),
     ("e2e", "--run-e2e"),
     ("chaos", "--run-chaos"),
+    (ENFORCING_POSTURE_MARKER, ENFORCING_POSTURE_FLAG),
 )
 _AUTOSKIPPED_LIVE_COUNTS = pytest.StashKey[dict[str, int]]()
 _DESELECTED_LIVE_COUNTS = pytest.StashKey[dict[str, int]]()
@@ -701,7 +913,7 @@ def format_unexecuted_live_suites_notice(
     autoskipped: dict[str, int],
     deselected: dict[str, int],
 ) -> list[str]:
-    """Build terminal notice lines for opt-in live suites omitted from the session."""
+    """Build terminal notice lines for opt-in live/enforcing suites omitted from the session."""
     lines: list[str] = []
     for marker_name, cli_flag in _LIVE_SUITE_MARKER_FLAGS:
         skipped_n = int(autoskipped.get(marker_name, 0))
@@ -714,8 +926,13 @@ def format_unexecuted_live_suites_notice(
         if deselected_n > 0:
             parts.append(f"{deselected_n} deselected")
         detail = ", ".join(parts)
+        target_hint = (
+            "with enforcing CAGE_ENV and KMS_GOVERNANCE_KEY"
+            if marker_name == ENFORCING_POSTURE_MARKER
+            else "against a live target"
+        )
         lines.append(
-            f"  [NOT EXECUTED] @{marker_name}: {detail} — pass {cli_flag} against a live target to execute"
+            f"  [NOT EXECUTED] @{marker_name}: {detail} — pass {cli_flag} {target_hint} to execute"
         )
     return lines
 
@@ -738,10 +955,25 @@ def pytest_terminal_summary(
     exitstatus: int,
     config: pytest.Config,
 ) -> None:
-    """Emit a controller-only summary whenever opt-in live suites were omitted."""
+    """Emit controller-only host provenance disclosure and unexecuted-suite notices."""
     del exitstatus
     if hasattr(config, "workerinput"):
         return
+    provenance = config.stash.get(_LIVE_PROVENANCE, None)
+    if provenance is not None:
+        terminalreporter.section("live execution host & identity disclosure", sep="-")
+        terminalreporter.write_line(
+            f"  host_posture={provenance['host_posture']} "
+            f"os={provenance['host_os']} "
+            f"macos_live_exception_active={provenance['macos_live_exception_active']} "
+            f"exception_scope={provenance['exception_scope']}"
+        )
+        terminalreporter.write_line(
+            f"  adc_principal={provenance['gcp_adc_principal']} "
+            f"gcloud_principal={provenance['gcloud_effective_principal']}"
+        )
+        terminalreporter.write_line(f"  disclosure: {provenance['disclosure']}")
+
     lines = format_unexecuted_live_suites_notice(
         config.stash.get(_AUTOSKIPPED_LIVE_COUNTS, {}),
         config.stash.get(_DESELECTED_LIVE_COUNTS, {}),
@@ -751,6 +983,11 @@ def pytest_terminal_summary(
     terminalreporter.section("live / opt-in suites not executed", sep="-")
     for line in lines:
         terminalreporter.write_line(line)
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Enforce scoped live-only test selection on macOS before running any item."""
+    assert_macos_live_item_allowed(item)
 
 
 def pytest_collection_modifyitems(
@@ -767,15 +1004,30 @@ def pytest_collection_modifyitems(
     _assert_selection_markers(items)
 
     run_integration = config.getoption("--run-integration")
+    run_service_integration = config.getoption("--run-service-integration")
+    run_toolchain_integration = config.getoption("--run-toolchain-integration")
     run_live_external = config.getoption("--run-live-external")
     run_partner_integration = config.getoption("--run-partner-integration")
     run_chaos = config.getoption("--run-chaos")
     run_e2e = config.getoption("--run-e2e")
+    run_enforcing_posture = is_enforcing_posture_cli_enabled(config)
 
     skip_integration = pytest.mark.skip(
         reason=(
-            "Integration test — requires live external services. "
+            "Live GKE cluster integration test — requires deployed GKE services. "
             "Pass --run-integration to enable (or run 'make test-mesh' for Linkerd mesh conformance)."
+        )
+    )
+    skip_service_integration = pytest.mark.skip(
+        reason=(
+            "Non-GKE service/container integration test (OPA, Redis, LangGraph compose). "
+            "Pass --run-service-integration to enable."
+        )
+    )
+    skip_toolchain_integration = pytest.mark.skip(
+        reason=(
+            "Local toolchain integration test (Node 22+ / npm CLI). "
+            "Pass --run-toolchain-integration to enable."
         )
     )
     skip_live_external = pytest.mark.skip(
@@ -796,6 +1048,12 @@ def pytest_collection_modifyitems(
     skip_e2e = pytest.mark.skip(
         reason="Live e2e test — requires a deployed gateway. Pass --run-e2e to enable."
     )
+    skip_enforcing_posture = pytest.mark.skip(
+        reason=(
+            "Enforcing-posture test — pass --run-enforcing-posture with enforcing "
+            "CAGE_ENV and KMS_GOVERNANCE_KEY to execute."
+        )
+    )
 
     from tests.fixtures.deployment_region import live_region_mismatch, marked_region
     from tests.fixtures.selection_flags import live_external_enabled
@@ -813,6 +1071,16 @@ def pytest_collection_modifyitems(
         if "integration" in marks and not run_integration:
             item.add_marker(skip_integration)
             autoskipped["integration"] = autoskipped.get("integration", 0) + 1
+        if "service_integration" in marks and not run_service_integration:
+            item.add_marker(skip_service_integration)
+            autoskipped["service_integration"] = (
+                autoskipped.get("service_integration", 0) + 1
+            )
+        if "toolchain_integration" in marks and not run_toolchain_integration:
+            item.add_marker(skip_toolchain_integration)
+            autoskipped["toolchain_integration"] = (
+                autoskipped.get("toolchain_integration", 0) + 1
+            )
         if "live_external" in marks and not live_external_enabled(
             marks,
             run_live_external=run_live_external,
@@ -833,37 +1101,46 @@ def pytest_collection_modifyitems(
         if "e2e" in marks and not run_e2e:
             item.add_marker(skip_e2e)
             autoskipped["e2e"] = autoskipped.get("e2e", 0) + 1
+        if ENFORCING_POSTURE_MARKER in marks and not run_enforcing_posture:
+            item.add_marker(skip_enforcing_posture)
+            autoskipped[ENFORCING_POSTURE_MARKER] = (
+                autoskipped.get(ENFORCING_POSTURE_MARKER, 0) + 1
+            )
 
 
 # ── OPA reachability fixtures ────────────────────────────────────────────────
 
 
 @pytest.fixture(scope="session")
-def require_opa_trade_policy():
-    """Skip the requesting test if OPA is unreachable or the trade.governance policy is not loaded.
+def require_opa_trade_policy(request: pytest.FixtureRequest):
+    """Ensure OPA is reachable and trade.governance policy is loaded.
 
-    Use via ``@pytest.mark.usefixtures("require_opa_trade_policy")`` on any
-    class or test that needs a live OPA instance with the trade.governance
-    policy loaded.  This fixture runs at test-setup time (not collection time),
-    so it never causes collection-time side effects.
+    When ``--run-service-integration`` is explicitly passed, missing ``OPA_URL``
+    or an unhealthy OPA server fails closed via ``pytest.fail`` instead of
+    silently skipping the service-integration lane.
     """
+    fail_closed = bool(
+        request.config.getoption("--run-service-integration", default=False)
+    )
+    skip_or_fail = pytest.fail if fail_closed else pytest.skip
+
     opa_url = os.environ.get("OPA_URL")
     if not opa_url:
-        pytest.skip("OPA_URL not set — skipping OPA integration test")
+        skip_or_fail("OPA_URL not set — OPA trade.governance policy required")
 
     import urllib.parse
 
     import httpx
 
-    raw = opa_url.rstrip("/")
+    raw = str(opa_url).rstrip("/")
     parsed = urllib.parse.urlparse(raw)
     base = f"{parsed.scheme}://{parsed.netloc}"
 
     try:
         resp = httpx.get(f"{base}/health", timeout=2)
         if not resp.is_success:
-            pytest.skip(
-                f"OPA health check failed ({resp.status_code}) — skipping OPA integration test"
+            skip_or_fail(
+                f"OPA health check failed ({resp.status_code}) at {base}/health"
             )
         resp2 = httpx.post(
             f"{base}/v1/data/trade/governance",
@@ -871,16 +1148,18 @@ def require_opa_trade_policy():
             timeout=2,
         )
         if not resp2.is_success:
-            pytest.skip(
-                "OPA trade.governance policy not loaded — skipping OPA integration test"
+            skip_or_fail(
+                f"OPA trade.governance policy not loaded ({resp2.status_code})"
             )
         result = resp2.json().get("result", {})
         if "allow" not in result:
-            pytest.skip(
-                "OPA trade.governance policy missing 'allow' key — skipping OPA integration test"
-            )
+            skip_or_fail("OPA trade.governance policy missing 'allow' key")
+    except pytest.fail.Exception:
+        raise
+    except pytest.skip.Exception:
+        raise
     except Exception as exc:
-        pytest.skip(f"OPA not reachable ({exc}) — skipping OPA integration test")
+        skip_or_fail(f"OPA not reachable ({exc})")
 
 
 @pytest.fixture(scope="session")
@@ -1147,12 +1426,8 @@ def requires_port_forward(pytestconfig, backend_url: str) -> None:
 
     # ─── Issue 4: Langfuse Compliance Project & Key Bootstrap ───
     try:
-        pk_comp = os.environ.get(
-            "LANGFUSE_COMPLIANCE_PUBLIC_KEY", "REDACTED_LANGFUSE_COMPLIANCE_PK"
-        )
-        sk_comp = os.environ.get(
-            "LANGFUSE_COMPLIANCE_SECRET_KEY", "REDACTED_LANGFUSE_COMPLIANCE_SK"
-        )
+        pk_comp = os.environ.get("LANGFUSE_COMPLIANCE_PUBLIC_KEY", "").strip()
+        sk_comp = os.environ.get("LANGFUSE_COMPLIANCE_SECRET_KEY", "").strip()
 
         # Check if in-cluster postgresql-0 exists (legacy StatefulSet) vs Cloud SQL (Track 6c)
         has_incluster_pg = (
@@ -1172,29 +1447,31 @@ def requires_port_forward(pytestconfig, backend_url: str) -> None:
         )
 
         if has_incluster_pg:
-            # 1. PostgreSQL DB Seeding via kubectl exec
-            # Generate a fresh bcrypt hash of the secret key (11 rounds, matches Langfuse default)
+            if not pk_comp or not sk_comp:
+                pytest.fail(
+                    "In-cluster PostgreSQL seeding requires LANGFUSE_COMPLIANCE_PUBLIC_KEY "
+                    "and LANGFUSE_COMPLIANCE_SECRET_KEY to be configured."
+                )
+            # 1. PostgreSQL DB Seeding via kubectl exec (no sh -c / SQL f-string interpolation)
             hashed_secret = bcrypt.hashpw(sk_comp.encode(), bcrypt.gensalt(11)).decode(
                 "utf-8"
             )
-            display_secret = "sk-lf-...3162"
+            display_secret = (
+                f"sk-lf-...{sk_comp[-4:]}" if len(sk_comp) >= 4 else "sk-lf-****"
+            )
 
-            sql_script = f"""
-            -- Ensure cage-compliance project exists
+            sql_script = """
             INSERT INTO projects (id, name, org_id, created_at, updated_at, has_traces)
             VALUES ('cage-compliance', 'cage-compliance', 'CAGE', NOW(), NOW(), false)
             ON CONFLICT (id) DO NOTHING;
 
-            -- Upsert compliance api key.
-            -- fast_hashed_secret_key is intentionally NULL: Langfuse's apiAuth.ts lazily
-            -- populates it via bcrypt fallback on the first successful authentication.
             INSERT INTO api_keys (id, note, public_key, hashed_secret_key, display_secret_key, project_id, fast_hashed_secret_key, scope)
             VALUES (
               'cmpa7dkag0001zt07e609comp',
               'Provisioned Compliance Key',
-              '{pk_comp}',
-              '{hashed_secret}',
-              '{display_secret}',
+              :'pk_comp',
+              :'hashed_secret',
+              :'display_secret',
               'cage-compliance',
               NULL,
               'PROJECT'::"ApiKeyScope"
@@ -1227,9 +1504,8 @@ def requires_port_forward(pytestconfig, backend_url: str) -> None:
                     )
                     if secret_out:
                         pg_password = base64.b64decode(secret_out.strip()).decode()
-                except Exception:
+                except subprocess.SubprocessError:
                     pass
-            env_vars = f"PGPASSWORD={pg_password}"
             subprocess.run(
                 [
                     "kubectl",
@@ -1239,9 +1515,19 @@ def requires_port_forward(pytestconfig, backend_url: str) -> None:
                     "-n",
                     "governance-stack",
                     "--",
-                    "sh",
-                    "-c",
-                    f"env {env_vars} psql -U langfuse -d langfuse",
+                    "env",
+                    f"PGPASSWORD={pg_password}",
+                    "psql",
+                    "-U",
+                    "langfuse",
+                    "-d",
+                    "langfuse",
+                    "-v",
+                    f"pk_comp={pk_comp}",
+                    "-v",
+                    f"hashed_secret={hashed_secret}",
+                    "-v",
+                    f"display_secret={display_secret}",
                 ],
                 input=sql_script,
                 text=True,
@@ -1262,27 +1548,59 @@ def requires_port_forward(pytestconfig, backend_url: str) -> None:
                 "✅ [pytest bootstrap] Cloud SQL posture: preserving isolated LANGFUSE_COMPLIANCE_* credentials."
             )
 
-        # 3. Inject keys into os.environ for integration tests
-        # Keys are sourced from env vars (set via setup_test_env.sh or CI secrets).
-        # LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY must be set before running
-        # integration tests — see .env.example for the required variable names.
         if not os.environ.get("LANGFUSE_PUBLIC_KEY"):
             print(
-                "\n⚠️ [pytest bootstrap] LANGFUSE_PUBLIC_KEY not set — Langfuse integration tests will be skipped."
+                "\n⚠️ [pytest bootstrap] LANGFUSE_PUBLIC_KEY not set — Langfuse integration tests may fail."
             )
         if not os.environ.get("LANGFUSE_SECRET_KEY"):
             print(
-                "\n⚠️ [pytest bootstrap] LANGFUSE_SECRET_KEY not set — Langfuse integration tests will be skipped."
+                "\n⚠️ [pytest bootstrap] LANGFUSE_SECRET_KEY not set — Langfuse integration tests may fail."
             )
-        os.environ["LANGFUSE_COMPLIANCE_PUBLIC_KEY"] = pk_comp
-        os.environ["LANGFUSE_COMPLIANCE_SECRET_KEY"] = sk_comp
-        os.environ["SKIP_LANGFUSE_CHECKS"] = "0"
-        print(
-            "🚀 [pytest bootstrap] Set LANGFUSE_COMPLIANCE_* env vars and set SKIP_LANGFUSE_CHECKS=0."
-        )
-
-    except Exception as e:
+        if pk_comp:
+            os.environ["LANGFUSE_COMPLIANCE_PUBLIC_KEY"] = pk_comp
+        if sk_comp:
+            os.environ["LANGFUSE_COMPLIANCE_SECRET_KEY"] = sk_comp
+        os.environ["SKIP_LANGFUSE_CHECKS"] = os.environ.get("SKIP_LANGFUSE_CHECKS", "0")
+    except subprocess.SubprocessError as e:
         print(f"\n⚠️ [pytest bootstrap] Langfuse compliance bootstrapping failed: {e}")
+
+
+_LOOPBACK_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _merge_no_proxy_hosts(existing: str) -> str:
+    """Append loopback addresses to a comma-separated NO_PROXY list without duplicates."""
+    entries = [part.strip() for part in existing.split(",") if part.strip()]
+    seen = {part.lower() for part in entries}
+    for host in _LOOPBACK_NO_PROXY_HOSTS:
+        if host.lower() not in seen:
+            entries.append(host)
+            seen.add(host.lower())
+    return ",".join(entries)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def bypass_proxy_for_loopback():
+    """Ensure loopback addresses bypass HTTP(S)_PROXY for local test servers."""
+    previous_upper = os.environ.get("NO_PROXY")
+    previous_lower = os.environ.get("no_proxy")
+    merged_seed = ",".join(
+        val for val in (previous_upper, previous_lower) if val and val.strip()
+    )
+    updated = _merge_no_proxy_hosts(merged_seed)
+    os.environ["NO_PROXY"] = updated
+    os.environ["no_proxy"] = updated
+    try:
+        yield updated
+    finally:
+        if previous_upper is None:
+            os.environ.pop("NO_PROXY", None)
+        else:
+            os.environ["NO_PROXY"] = previous_upper
+        if previous_lower is None:
+            os.environ.pop("no_proxy", None)
+        else:
+            os.environ["no_proxy"] = previous_lower
 
 
 @pytest.fixture(scope="session", autouse=True)

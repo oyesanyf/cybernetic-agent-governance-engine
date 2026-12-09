@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
+import fakeredis.aioredis
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -40,11 +42,30 @@ from src.gateway.server.workload_identity import (
     IdentityPolicy,
     WorkloadIdentityMiddleware,
 )
+from tests.fixtures.enforcing_bootstrap import install_hermetic_enforcing_bootstrap
 from tests.integrations.provider_02.state_commitment_support import (
     RecordingEvidenceSink,
 )
 
 pytestmark = [pytest.mark.unit, pytest.mark.local]
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_enforcing_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_hermetic_enforcing_bootstrap(monkeypatch)
+    quarantine_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(
+        "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+        quarantine_redis,
+    )
+    stub_sink = MagicMock(name="state_commitment_audit_sink")
+    stub_sink._running = True
+    stub_sink.ingest = AsyncMock(return_value="1-0")
+    stub_sink.ingest_sync = AsyncMock(return_value="1-0")
+    monkeypatch.setattr(
+        "src.gateway.governance.evidence.stream._evidence_sink", stub_sink
+    )
+
 
 TRUSTED = "advisor.cage.serviceaccount.identity.linkerd.cluster.local"
 UNTRUSTED = "intruder.cage.serviceaccount.identity.linkerd.cluster.local"
@@ -53,6 +74,7 @@ UNTRUSTED = "intruder.cage.serviceaccount.identity.linkerd.cluster.local"
 def _apps(sink: RecordingEvidenceSink | None, *, with_service: bool = True) -> FastAPI:
     governance = FastAPI()
     governance.include_router(router)
+    governance.state.redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     if with_service:
         governance.state.state_commitments = StateCommitmentService(sink)
     root = FastAPI()
@@ -127,6 +149,9 @@ class TestEndpointIdentity:
 
 class TestEndpointErrors:
     @pytest.mark.asyncio
+    @pytest.mark.covers(
+        "src.gateway.server.state_commitment_api:commit_state_endpoint#except StateCommitmentError as exc"
+    )
     async def test_chain_outage_is_503(self) -> None:
         response = await _post(
             _apps(RecordingEvidenceSink(fail=True)),
@@ -136,6 +161,9 @@ class TestEndpointErrors:
         assert response.status_code == 503
 
     @pytest.mark.asyncio
+    @pytest.mark.covers(
+        "src.gateway.server.state_commitment_api:commit_state_endpoint#except RuntimeError as exc"
+    )
     async def test_missing_service_is_503(self) -> None:
         response = await _post(
             _apps(None, with_service=False), _body(), {"l5d-client-id": TRUSTED}

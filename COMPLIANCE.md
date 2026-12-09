@@ -81,11 +81,11 @@ The Cybernetic Agent Governance Engine (CAGE) splits its internal control framew
 | **AARM Primitives** | DEFER State Machine (Confidence-Starvation Boundary) | **CSA AARM-V7** <br> **ISO/IEC 42001 §A.8.4** | `CTRL_DFR_008` | `src/gateway/governance/defer_queue.py` | *All Regions* |
 | **AARM Primitives** | 11-Vector AARM Threat Conformance Report | **CSA AARM v1.0** | `CTRL_AARM_009` | `src/compliance_bridge/aarm_mapper.py` | *All Regions* |
 | **Security Gates** | Open Policy Agent (OPA) Guardrail & Constraints | **ISO/IEC 42001 §A.6.1** <br> (Enterprise Policy) | `CTRL_OPA_005` | `src/gateway/governance/governor/stages/opa.py` | *All Regions* |
-| **AI Safety (US_FED)** | Confabulation / Hallucination Rate Enforcement | **NIST AI 600-1 §2.1** | `CTRL_AGT_001` | `src/gateway/governance/confabulation_scorer.py` | `US_FED` only |
-| **AI Safety (US_FED)** | PII Sanitization & Data Privacy Audit Logging | **NIST AI 600-1 §2.2** | `CTRL_PII_010` | `src/gateway/governance/pii_sanitizer.py` | `US_FED` only |
-| **AI Safety (US_FED)** | Prompt Injection Detection & CausalGatekeeper WAL Integrity | **NIST AI 600-1 §2.3** | `CTRL_WAL_002` | `src/gateway/governance/prompt_injection_detector.py` | `US_FED` only |
-| **AI Safety (US_FED)** | Human-AI Configuration / HITL Escalation (DEFER Queue) | **NIST AI 600-1 §2.5** | `CTRL_DFR_008` | `src/gateway/governance/defer_queue.py` | `US_FED` only |
-| **AI Safety (US_FED)** | CBRN Content Filtering (NeMo Guardrails) | **NIST AI 600-1 §2.6 / §2.12** | `CTRL_CBRN_011` | `src/integrations/nemo/colang/cbrn_rails.co` | `US_FED` only *(Cat-M: AO pre-approval required)* |
+| **AI Safety (US_FED)** | Confabulation / Hallucination Rate Enforcement | **NIST AI 600-1 §2.2** | `CTRL_AGT_001` | `src/gateway/governance/confabulation_scorer.py` | `US_FED` only |
+| **AI Safety (US_FED)** | PII Sanitization & Data Privacy Audit Logging | **NIST AI 600-1 §2.4** | `CTRL_PII_010` | `src/gateway/governance/pii_sanitizer.py` | `US_FED` only |
+| **AI Safety (US_FED)** | Prompt Injection Detection & CausalGatekeeper WAL Integrity | **NIST AI 600-1 §2.9** | `CTRL_WAL_002` | `src/gateway/governance/prompt_injection_detector.py` | `US_FED` only |
+| **AI Safety (US_FED)** | Human-AI Configuration / HITL Escalation (DEFER Queue) | **NIST AI 600-1 §2.7** | `CTRL_DFR_008` | `src/gateway/governance/defer_queue.py` | `US_FED` only |
+| **AI Safety (US_FED)** | CBRN Content Filtering (NeMo Guardrails) | **NIST AI 600-1 §2.1 / §2.12** | `CTRL_CBRN_011` | `src/integrations/nemo/colang/cbrn_rails.co` | `US_FED` only *(Cat-M: AO pre-approval required)* |
 | **Infrastructure** | GKE Clusters, Workload Identity, Pod Networking | **NIST RMF (SP 800-37)** <br> **FedRAMP HIGH** | *Out of Code Scope* | `infra/modules/gcp_gke_cluster/` | *GCP GKE reference deployment target (`infra/targets/gcp-gke/`); not required for local `docker-compose.yml` development* |
 
 ---
@@ -173,7 +173,7 @@ An enforcing `EU_ECB` posture refuses to start when the `NormativeProvider` is t
 
 ### 2.6 Provenance Hash Chain Integrity
 
-**Source:** [`src/gateway/governance/provenance_chain.py`](src/gateway/governance/provenance_chain.py) · **Control:** `CTRL_CTX_007`
+**Source:** [`src/compliance_bridge/context_accumulator.py`](src/compliance_bridge/context_accumulator.py) · **Control:** `CTRL_CTX_007` · **Correction (`2026-11-23`, `POAM-2026-246`):** this section previously named [`src/gateway/governance/provenance_chain.py`](src/gateway/governance/provenance_chain.py), an unwired library with no production caller; the formula below is the context accumulator's `_link_hash()` chain, which `CTRL_CTX_007` maps to in the tables above.
 
 SHA-256 hash chain with O(n) construction:
 
@@ -267,7 +267,7 @@ Full STPA hazard analysis (UCAs 1–9, Saga pattern, FiscalLimitGuard): [`docs/s
 *   **Status:** Partially Automated.
 *   **Mechanism:** There are **33 validation manifests** in `compliance/lula/` covering ISO 42001 (universal), NIST SP 800-53 (US_FED), NIST AI 600-1 (US_FED), EU AI Act/GDPR/DORA (EU_ECB), and MAS FEAT/Notice 655/TRM (APAC_MAS) (the unmanaged static CronJob `de5534ac:deployment/k8s/lula-cron.yaml` was retired with `deployment/k8s/`; Terraform CronJob provisioning is tracked under `POAM-2026-195`). `#664` (`372daad2`) migrated all 33 specs to the Lula v0.16.0 `resource-rule` / `requests` schema (`tests/test_lula_v0160_schema.py`) and added fail-closed assessment verification (`scripts/verify_lula_assessment_results.py`), while 5 manifests remain `.stub-baseline` stubs (`scripts/check_lula_stub_count.py`) and live cluster execution requires an active deployment (`POAM-2026-080`, `POAM-2026-169` Instance 12). See [`compliance/lula/README.md`](compliance/lula/README.md) for the full status table and activation instructions.
 
-    **Ratings:** [`compliance/lula/README.md`](compliance/lula/README.md) is the only place a manifest is rated, and only a manifest it rates Active may back a POA&M closure. It rates **12 of the 26 evaluated manifests Active**: `a52`, `a53`, `a92` and `iso001-token-quota` in every region, and `ac3`, `au12`, `cilium-dpv2`, `ia3`, `metrics`, `sc4`, `sc8` and `si2` for US_FED. Each Active row names the rules its manifest's `validate` composes, held to the Rego by `tests/unit/test_lula_description_parity.py`. `sc8` checks Memorystore CA pinning only; no Lula manifest checks TLS enforcement or Linkerd mTLS. The 14 evaluated stubs include the five NIST AI 600-1 placeholders in §G and `ftra`, `eu-fria`, `tqp007` and `flowsignal`, re-rated on 2026-11-14 because `#664` had removed most of what they asserted (POAM-2026-219).
+    **Ratings:** [`compliance/lula/README.md`](compliance/lula/README.md) is the only place a manifest is rated, and only a manifest it rates Active may back a POA&M closure. It rates **10 of the 26 evaluated manifests Active**: `a52`, `a53`, `a92` and `iso001-token-quota` in every region, and `au12`, `cilium-dpv2`, `ia3`, `metrics`, `sc8` and `si2` for US_FED. Each Active row names the rules its manifest's `validate` composes, held to the Rego by `tests/unit/test_lula_description_parity.py`. `sc8` checks Memorystore CA pinning only; no Lula manifest checks TLS enforcement or outbound client TLS. The 16 evaluated stubs include `ac3` and `sc4` (re-rated `Stub` on 2026-11-29 under POAM-2026-260), the five NIST AI 600-1 placeholders in §G, `aarm-vectors`, `ac2`, `cm6`, `ia5`, `ir6`, and `ftra`, `eu-fria`, `tqp007` and `flowsignal`, re-rated on 2026-11-14 because `#664` had removed most of what they asserted (POAM-2026-219).
 
 ### G. NIST AI 600-1 Generative AI Risk Management (US_FED Profile)
 *   **Status:** Phase 0 Scaffolding Complete (2026-06-15). Full assertions target Phase 2–3 per [`docs/compliance/us_fed/AI_600_1_IMPLEMENTATION_PLAN.md`](docs/compliance/us_fed/AI_600_1_IMPLEMENTATION_PLAN.md).
@@ -276,11 +276,11 @@ Full STPA hazard analysis (UCAs 1–9, Saga pattern, FiscalLimitGuard): [`docs/s
 
     | AI 600-1 Section | Risk Domain | CAGE Implementation | Lula Manifest | POAM |
     | --- | --- | --- | --- | --- |
-    | §2.1 | Confabulation / Hallucination | `confabulation_scorer.py` — confidence gate ≥ 0.95; provenance signing via AgentSight | `lula-validation-ai600-confabulation.yaml` | AI600-001 |
-    | §2.2 | Data Privacy / PII | `pii_sanitizer.py` (Presidio) — PII scrubbed before LLM; CMEK-encrypted audit log | `lula-validation-ai600-data-privacy.yaml` | AI600-002 |
-    | §2.3 | Prompt Injection | `prompt_injection_detector.py` + `causal/gatekeeper.py` WAL integrity | `lula-validation-ai600-prompt-injection.yaml` | AI600-003 |
-    | §2.5 | Human-AI Configuration | `defer_queue.py` + `src/cage_finance/tiers/consensus_tier.py` — DEFER SLA ≤ 4 h; consensus threshold $10,000 | `lula-validation-ai600-human-ai-config.yaml` | AI600-005 |
-    | §2.6 / §2.12 | CBRN & Value Chain | NeMo `cbrn_rails.co` — Tier-1 keyword list; NeMo CBRN rail deployed | `lula-validation-ai600-cbrn.yaml` | AI600-007 |
+    | §2.2 | Confabulation / Hallucination | [`ConfidenceStage`](src/gateway/governance/governor/stages/confidence.py) — universal confidence gate ≥ 0.95; passive telemetry via `confabulation_scorer.py` (`agentsight-daemon` retired) | `lula-validation-ai600-confabulation.yaml` | AI600-001 |
+    | §2.4 | Data Privacy / PII | `pii_sanitizer.py` (Presidio) — PII scrubbed before LLM; CMEK-encrypted audit log | `lula-validation-ai600-data-privacy.yaml` | AI600-002 |
+    | §2.9 | Prompt Injection | `prompt_injection_detector.py` + `src/gateway/governance/causal/gatekeeper.py` WAL integrity | `lula-validation-ai600-prompt-injection.yaml` | AI600-003 |
+    | §2.7 | Human-AI Configuration | `defer_queue.py` + `src/cage_finance/tiers/consensus_tier.py` — DEFER SLA ≤ 4 h; consensus threshold $10,000 | `lula-validation-ai600-human-ai-config.yaml` | AI600-005 |
+    | §2.1 / §2.12 | CBRN & Value Chain | NeMo `cbrn_rails.co` — Tier-1 keyword list; NeMo CBRN rail deployed | `lula-validation-ai600-cbrn.yaml` | AI600-007 |
 
 *   **Companion Documentation:**
     *   [`docs/compliance/us_fed/AI_600_1_IMPLEMENTATION_PLAN.md`](docs/compliance/us_fed/AI_600_1_IMPLEMENTATION_PLAN.md) — phased implementation plan (Phase 0–3, Weeks 1–52)
@@ -303,7 +303,7 @@ Full STPA hazard analysis (UCAs 1–9, Saga pattern, FiscalLimitGuard): [`docs/s
     11. `POST /v1/defer/{defer_id}/escalate` — Escalates deferred tokens to `MANUAL_REVIEW` after TTL expiry (4 hours).
     12. `GET /v1/prompts/{name}` — Proxy endpoint; fetches Langfuse prompts by name via HTTP.
     13. `GET /v1/telemetry/history` — Fetches paginated historical compliance telemetry from the Langfuse compliance project.
-    14. `GET /v1/events/stream` — SSE governance event stream consumed by the AgentSight UI KernelDashboard.
+    14. `GET /v1/events/stream` — SSE governance event stream published by `GovernanceEventBus` for downstream compliance subscribers (the legacy `agentsight-ui` frontend was retired under `POAM-2026-193`).
 
 ### I. Dependency Security — `diskcache` CVE-2025-69872 Remediation
 *   **Status:** Remediated in v2.0.0.

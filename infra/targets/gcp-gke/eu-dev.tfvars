@@ -24,7 +24,7 @@
 # What changes automatically vs US_FED (no code changes required):
 #   - Confidence threshold: 0.97 (vs 0.95 US) — EU AI Act Art. 9 High-Risk AI
 #   - Drawdown limit: 4% (vs 5% US) — EBA adverse scenario calibration
-#   - CBF gamma: 0.6 (vs 0.5 US) — more aggressive safety filter
+#   - CBF gamma: 0.5 (aligned with US baseline under POAM-2026-304)
 #   - Consensus threshold: $7,500 (vs $10,000 US) — GDPR Art. 22 human oversight
 #   - UCA-5 drawdown block: 3.5% (vs 4.5% US) — EBA cushion requirement
 #   - UCA-6 max order volume: 0.5% daily vol (vs 1% US) — MiFID II MAR Art. 12
@@ -78,27 +78,21 @@ cage_deployment_region = "EU_ECB"
 # control-plane allowlist, PITR); cage_deployment_region above selects EU_ECB.
 enforce_in_dev = true
 # POAM-024: HA decoupled from compliance — set explicitly false for dev cost optimization
-enable_high_availability       = false
-enable_deletion_protection     = false
-enable_binary_authorization    = false
-enable_audit_logging           = true # DORA Art. 10 — mandatory for EU
-enable_cmek                    = false
-enable_private_master_endpoint = false
-enable_pod_security_standards  = false # Apply manually via pod-security-admission.yaml
-enable_dataplane_v2            = true
-enable_fqdn_network_policy     = true
+enable_high_availability              = false
+enable_deletion_protection            = false
+enable_binary_authorization           = true
+binary_authorization_enforcement_mode = "DRYRUN_AUDIT_LOG_ONLY"
+enable_audit_logging                  = true # DORA Art. 10 — mandatory for EU
+enable_cmek                           = true
+enable_private_master_endpoint        = true
+enable_private_nodes                  = true
+enable_pod_security_standards         = true
+pod_security_level                    = "restricted"
+enable_dataplane_v2                   = true
+enable_fqdn_network_policy            = true
 
-# SECURITY (C-06): Restrict to RFC 1918 private ranges only.
-# Never use 0.0.0.0/0 — it exposes the GKE API server to the internet.
-# Replace 10.0.0.0/8 with your VPN/office CIDR ranges before deploying.
-# Example: authorized_networks = [{ cidr = "203.0.113.0/24", display_name = "EU VPN" }]
-# GDPR Art. 32 — appropriate technical measures; restrict in prod
-authorized_networks = [
-  {
-    cidr         = "10.0.0.0/8"
-    display_name = "RFC-1918 private range (restrict to VPN CIDR in prod)"
-  }
-]
+# Authorized networks: deliberately not committed here (POAM-2026-275).
+# Supply operator/VPN CIDRs via TF_VAR_authorized_networks or terraform.auto.tfvars.
 
 # ─── Cost Optimization (Dev: Same node types as US dev) ───────────────────────
 primary_node_pool_machine_type  = "e2-standard-4"
@@ -164,3 +158,8 @@ langfuse_s3_secret_key = "" # Empty selects native GCS Workload Identity (no HMA
 # ─── Signing keys (POAM-2026-079) ─────────────────────────────────────────────
 # Dev posture only: SOFTWARE protection. Staging/prod keep the HSM default.
 kms_signing_protection_level = "SOFTWARE"
+
+# ─── Human HITL Operator Identity (POAM-2026-196 / POAM-2026-275) ──────────────
+# Supply real organization human OIDC allowlist and trust-anchor values plus
+# non-example WebAuthn RP ID / origins in gitignored terraform.auto.tfvars or via
+# TF_VAR_* before planning; .example placeholders are refused at plan time.

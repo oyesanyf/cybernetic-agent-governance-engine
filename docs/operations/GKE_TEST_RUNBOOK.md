@@ -50,6 +50,51 @@ Expected container counts per pod in `governance-stack` (`linkerd.io/inject: ena
 - `compliance-bridge`, and `governed-financial-advisor` when `inference_backend = "vllm"`: **`2/2` Ready** (application container + `linkerd-proxy`).
 - `langfuse-web`, `langfuse-worker`: **`3/3` Ready** (application container + `cloud-sql-proxy` + `linkerd-proxy`).
 
+### Scoped Live-Test Verifier & macOS Live-Suite Exception (POAM-2026-285 Option B)
+
+Hermetic `[unit, local]`, `service_integration`, and `toolchain_integration` suites are strictly blocked on macOS (`darwin`) even when `CAGE_ALLOW_MACOS_TESTS=1` is set ([`tests/fixtures/macos_live_guard.py`](../../tests/fixtures/macos_live_guard.py)) — run those suites on `vm-gate` or CI. Only explicit cluster/cloud live invocations (`--run-integration`, `--run-e2e`, `--run-live-external`, `--run-partner-integration`, `--run-chaos`, and probe CLIs [`verify_binauthz_negative_probe.py`](../../scripts/verify_binauthz_negative_probe.py), [`verify_audit_corroboration.py`](../../scripts/verify_audit_corroboration.py), [`verify_langfuse_posture.py`](../../scripts/verify_langfuse_posture.py), [`run_gke_e2e_suite.py`](../../tests/e2e/run_gke_e2e_suite.py)) may run from macOS, and they fail closed unless:
+
+1. **Scoped Service-Account Impersonation ([`live_execution_provenance.py`](../../scripts/live_execution_provenance.py))**: Active ADC and `gcloud` credentials resolve to a scoped verifier service account (`cage-live-verifier@<project>.iam.gserviceaccount.com`), rejecting human `authorized_user` OAuth credentials, personal `user_account` sessions, `sa-cage-deployer`, and Compute Engine default SAs.
+2. **Least-Privilege GCP & Kubernetes Boundary ([`live_verifier.tf`](../../infra/targets/gcp-gke/live_verifier.tf), [`live-verifier-guard.yaml`](../../infra/targets/gcp-gke/charts/live-verifier-guard/templates/live-verifier-guard.yaml))**:
+   - Provisioned in non-prod only (`live_verifier_is_prod` blocks `prod`/`production`) when `live_test_operator_principals` (`<= 3` named principals) is configured; `roles/iam.serviceAccountTokenCreator` is bound strictly on the verifier SA resource.
+   - Grants `roles/container.clusterViewer` + explicit Kubernetes `Role`s in `governance-stack` and `default` with zero `secrets` reads, zero `pods/exec`, and zero `cronjobs`/`deployments` patch/scale (keeping Lula quiescing strictly on `sa-cage-deployer` so the verifier cannot suppress audit failures).
+   - Pairs RBAC with `restricted` Pod Security Admission on `default` and the principal-scoped `ValidatingAdmissionPolicy` (`cage-live-verifier-workload-scope`), pinning `default` Pods to the `default` SA (`automountServiceAccountToken: false`), `governance-stack` `Job`s to `cage-advisor-sa` (`automountServiceAccountToken: false`, zero GSA/RBAC), and `governance-stack` `ConfigMap` mutations exclusively to the ephemeral E2E runner maps (`cage-gate-w-seed-runner`, `cage-verify-trade-e2e-a-runner`, `cage-verify-trade-e2e-b-runner`).
+   - Conditions WORM `roles/storage.objectCreator` on `objects/live-tests/` only (`evidence-stream/` custody write and all deletes remain denied).
+3. **Explicit `unlocked_workstation` Disclosure**: [`staging_lifecycle.sh`](../../scripts/staging_lifecycle.sh) (`run_as_live_verifier`) wraps Phase 3–5 live suites and probes with `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` + an ephemeral `0600` `impersonated_service_account` ADC file cleaned on exit, and records `"host_posture": "unlocked_workstation"` alongside the resolved verifier SA across pytest terminal summaries, `<archive-dir>/manifest.json` (`execution_provenance` and `verification_boundary_disclosures`), and probe JSON outputs.
+
+### Connect Gateway Access from Shared-NAT Workstations (`POAM-2026-307`)
+
+Workstations behind shared NAT (where static `/32` `authorized_networks` entries do not cover egress IPs) connect to non-prod GKE clusters (`cage-staging`, `dev`) through **Google Cloud Fleet Connect Gateway** ([`connect_gateway.tf`](../../infra/targets/gcp-gke/connect_gateway.tf)) without relaxing `master_authorized_networks_config` or `local.enforcing_posture`:
+
+1. **Non-Prod API & Fleet Boundary**: [`connect_gateway.tf`](../../infra/targets/gcp-gke/connect_gateway.tf) and [`bootstrap_gcp_project.sh`](../../scripts/bootstrap_gcp_project.sh) enable `gkehub.googleapis.com`, `gkeconnect.googleapis.com`, and `connectgateway.googleapis.com`, register `module.gke` in a regional Fleet membership (`location = var.region`, `membership_id = module.gke.cluster_name`), and strictly forbid enablement in `prod`/`production`.
+2. **Identity Composition (`cage-live-verifier`)**: `roles/gkehub.gatewayAdmin` and `roles/gkehub.viewer` bind strictly to `cage-live-verifier@<project>.iam.gserviceaccount.com` (never directly to human users). Enabling Connect Gateway in non-prod without `1–3` principals in `live_test_operator_principals` fails at plan time via resource preconditions (use `enable_connect_gateway = false` to disable Connect Gateway cleanly); in-cluster requests remain scoped by `live_verifier_governance_stack` (`pods/portforward` `get`/`create`, zero `secrets`, zero `pods/exec`) and `live-verifier-guard`.
+3. **Fetching Connect Gateway Credentials (`POAM-2026-308` Programmatic Wrapper)**:
+   ```bash
+   # Configure Connect Gateway kubeconfig with enforced cage-live-verifier impersonation
+   # (verifies token minting fail-closed and removes --use_application_default_credentials):
+   python3 scripts/connect_gateway_kubeconfig.py configure \
+     --membership=cage-staging \
+     --location="${GOOGLE_CLOUD_LOCATION:-us-central1}" \
+     --project="${GOOGLE_CLOUD_PROJECT}" \
+     --impersonate-service-account="cage-live-verifier@${GOOGLE_CLOUD_PROJECT}.iam.gserviceaccount.com"
+
+   # Or print the resolved command directly from Terraform outputs:
+   terraform -chdir=infra/targets/gcp-gke output -raw kubectl_connect_gateway_command
+
+   # Staging lifecycle harness flag (Phase 2 & Stage 5b use the same wrapper):
+   ./scripts/staging_lifecycle.sh --connect-gateway --skip-provision
+   ```
+
+   - **Fail-Closed Kubeconfig Guard (`POAM-2026-308`)**: Raw `gcloud container fleet memberships get-credentials` hardcodes `gke-gcloud-auth-plugin --use_application_default_credentials` while ignoring `--impersonate-service-account`. [`scripts/connect_gateway_kubeconfig.py`](../../scripts/connect_gateway_kubeconfig.py) verifies impersonated token minting *before* modifying `~/.kube/config`, replaces `--use_application_default_credentials` with `--account=<caller>` and `--impersonate_service_account=cage-live-verifier@<project>.iam.gserviceaccount.com`, and rejects any defective kubeconfig. [`scripts/port_forward.sh`](../../scripts/port_forward.sh) (`port_forward_staging.sh`) also calls `connect_gateway_kubeconfig.py verify --require-connect-gateway` and refuses to run if `--use_application_default_credentials` or missing impersonation is detected.
+
+4. **Streaming & Tunnel Operational Constraints**:
+   - **Client/Cluster Version**: `kubectl port-forward` through Connect Gateway requires `kubectl >= 1.31` (native GKE nodes and `cage-staging` satisfy server requirements without installing an in-cluster Connect Agent). Following `#1076` (`a75927b9`), `infra/targets/gcp-gke/providers.tf` routes non-prod Kubernetes/Helm providers via Connect Gateway and the `pods/portforward` `"get"` verb is live on `cage-staging` (`Role/cage-live-verifier`).
+   - **Stream Quota (`active_streams`)**: Connect Gateway defaults to **10 concurrent active streams** (`connectgateway.googleapis.com/active_streams`) per fleet host project and drops idle streams after ~20–30 minutes. Stop unused port-forward daemons (`bash scripts/port_forward_staging.sh --stop`) before starting GPU/vLLM tunnels alongside core governance tunnels.
+5. **Control-Plane Reachability Posture (`master_authorized_networks_config` + Connect Gateway)**:
+   - Connect Gateway routes through Google's Fleet control plane with IAM authorization (`roles/gkehub.gatewayAdmin` + `roles/gkehub.viewer` on `cage-live-verifier`, failing closed via resource preconditions if `live_test_operator_principals` is empty whenever Connect Gateway is enabled). Where static maintainer `/32` CIDRs also exist in `master_authorized_networks_config`, effective reachability is the **union** of both paths.
+   - **Live `cage-staging` state (`2026-12-08`, converged in `#1072` `ff8b8856`, `#1076` `a75927b9`, & `#1077` `71e0c093`):** Both legacy static `/32` entries (`POAM-2026-183` residential DHCP `/32` and the stale venue `/32`) have been removed from `cage-staging`, leaving `masterAuthorizedNetworksConfig` enforcing zero CIDRs (`enabled: true`, `cidrBlocks: []`, `gcpPublicCidrsAccessEnabled: false`, `privateEndpointEnforcementEnabled: true`) while untargeted Terraform routes Kubernetes/Helm providers over Connect Gateway (`Plan: No changes`), `kubectl -n governance-stack get pods` (`10` pods) and `scripts/port_forward_staging.sh` (`:3000`, `:3001`, `:8080`, `:3002` `200 OK`) run strictly as `cage-live-verifier` (`get role` returns `Forbidden`), and raw `get-credentials` kubeconfigs fail closed (`exit 1`, fail-closed path verified live on a non-ADC host; ADC silent-downgrade path eliminated by construction).
+   - **CLI caveat:** `gcloud container clusters update --master-authorized-networks` cannot accept an empty list (and `--no-enable-master-authorized-networks` disables enforcement completely, exposing `0.0.0.0/0`), so out-of-band CLI resets of the final `/32` require GKE REST `UpdateCluster` with `enabled: true` and `cidrBlocks: []`.
+
 ### Managing the Port-Forward Daemon
 
 Start auto-reconnecting tunnels in daemon mode using [`scripts/port_forward_staging.sh`](../../scripts/port_forward_staging.sh):
@@ -139,11 +184,11 @@ pkill -f "kubectl port-forward"
 
 Under `EVIDENCE_CHAIN_BLOCKING=true` (default in every posture), **a `memorystore_governance` (`cage-valkey-gov-<env>`) custody outage is a full gateway outage — including for traffic that would otherwise have been allowed.** Every governed verdict (`ALLOW`, `DENY`, `DEFER`), single-use routing-seal consumption ([`verify_and_consume_seal()`](../../src/gateway/governance/routing_seal.py)), and permitted inference completion ([`_emit_proxy_pass_evidence()`](../../src/gateway/server/inference_proxy.py) on `POST /v1/chat/completions` and `POST /inference/v1/chat/completions`) blocks synchronously on a durable Redis DB `1` stream append before releasing its seal, execution, or completion bytes.
 
-- **Blast-radius shift (`service down`, not `audit gap`):** Losing `memorystore_governance` DB `1` does **not** degrade gracefully into un-audited completions; the gateway rolls back reserved `TokenQuotaProxy` quota and returns HTTP `503` (`evidence_chain_unavailable`) across both blocked and permitted traffic, paging `gateway_sustained_refusal_ratio` (`180s`) and `gateway_zero_permitted_requests` (`900s`). **Correction (`2026-11-16`, `POAM-2026-230`, `POAM-2026-231`):** neither policy pages anyone because no committed profile gives either a notification channel (`POAM-2026-230`), and `gateway_zero_permitted_requests` requires synthetic canary probes while the canary currently crash-loops on enforcing deployments for missing `CAGE_DEPLOYMENT_REGION` and biases both `#746` metrics toward healthy when admitted (`POAM-2026-231`). By contrast, an outage on `memorystore_app` (`cage-valkey-app-<env>`) affects only advisor/Langfuse application state and does **not** trip gateway custody.
+- **Blast-radius shift (`service down`, not `audit gap`):** Losing `memorystore_governance` DB `1` does **not** degrade gracefully into un-audited completions; the gateway rolls back reserved `TokenQuotaProxy` quota and returns HTTP `503` (`evidence_chain_unavailable`) across both blocked and permitted traffic, triggering `gateway_sustained_refusal_ratio` (`180s`) and `gateway_zero_permitted_requests` (`900s`). **Note (`POAM-2026-230`, `POAM-2026-231`):** enforcing plans require verified `alert_notification_channels` and deliver to GCP Cloud Pub/Sub as CAGE's reference-architecture terminal sink with adopter-operated human fan-out (`POAM-2026-230`, recorded in [`ALERT_QUEUE_READBACK.md`](ALERT_QUEUE_READBACK.md)), while `gateway_zero_permitted_requests` and `gateway_sustained_refusal_ratio` remain subject to the canary boot, `DEFER`-counting, and mutating-path coverage defects in `POAM-2026-231`. By contrast, an outage on `memorystore_app` (`cage-valkey-app-<env>`) affects only advisor/Langfuse application state and does **not** trip gateway custody.
 - **Incident triage checklist:**
   1. Check `cage_governance_evidence_publish_failures_total{kind}` on `:9090/metrics` (`PodMonitoring/gateway-metrics`) to confirm whether `503` responses originate from DB `1` custody append failures (`inference_proxy_pass`, `inference_proxy_refusal`, `seal_consumed`, `seal`, `refusal`, `deferral`).
   2. Inspect `memorystore_governance` Private Service Connect reachability (`/32` `primary_endpoint_ip` in [`network_policy.tf`](../../infra/targets/gcp-gke/network_policy.tf)), TLS CA mount (`ConfigMap/gateway-redis-ca` at `/etc/cage/tls/redis/ca.pem`), Workload Identity IAM (`roles/memorystore.dbConnectionUser` on `cage-gateway@<project>`), replica health for `WAIT 1 100`, and memory headroom under `maxmemory-policy=noeviction`.
-  3. Do **not** set `EVIDENCE_CHAIN_BLOCKING=false` in `staging` or `prod` unless executing an authorized break-glass override (which requires `CAGE_ALLOW_NONBLOCKING_PROD=true`, intentionally converts the incident from `"service down"` back to `"audit gap"`, and pages `gateway_evidence_append_reconciliation` once the `15m` append-to-permitted rate ratio stays `< 0.85` for `600s`). **Correction (`2026-11-16`, `POAM-2026-230`):** that policy pages no one (no committed profile gives it a notification channel), so under break-glass nothing reports permitted traffic without durable appends until `POAM-2026-230` closes; an operator who invokes break-glass must watch `cage_gateway_evidence_records_appended_total` against `cage_gateway_evidenced_requests_permitted_total` directly.
+  3. Do **not** set `EVIDENCE_CHAIN_BLOCKING=false` in `staging` or `prod` unless executing an authorized break-glass override (which requires `CAGE_ALLOW_NONBLOCKING_PROD=true`, intentionally converts the incident from `"service down"` back to `"audit gap"`, and triggers `gateway_evidence_append_reconciliation` once the `15m` append-to-permitted rate ratio stays `< 0.85` for `600s` onto the bound `alert_notification_channels` — GCP Cloud Pub/Sub terminal sink in CAGE's reference architecture, with human paging fan-out adopter-operated per `POAM-2026-230`; an operator invoking break-glass should also watch `cage_gateway_evidence_records_appended_total` against `cage_gateway_evidenced_requests_permitted_total` directly).
 
 ### Cluster Invariant Requirements
 - **Compliance Bridge `LANGFUSE_HOST`**: In GKE deployments, `LANGFUSE_HOST` must explicitly declare port `3000` (`http://langfuse-web.governance-stack.svc.cluster.local:3000`), as `langfuse-web` listens on `3000` (not `80`).
@@ -183,7 +228,7 @@ Asymmetric signing keys (`EC_SIGN_P256_SHA256`) live in keyring `cage-signing-<e
 - **`binauthz-attestor`**: Used exclusively by the dedicated Cloud Build service account (`cage-cloudbuild-<env>@<project>.iam.gserviceaccount.com`) via [`deployment/docker/cloudbuild.image.yaml`](../../deployment/docker/cloudbuild.image.yaml), [`scripts/build_images.sh`](../../scripts/build_images.sh), [`scripts/mirror_and_attest_images.sh`](../../scripts/mirror_and_attest_images.sh), and [`scripts/attest_image.sh`](../../scripts/attest_image.sh) (`gcloud beta container binauthz attestations sign-and-create` + fail-closed `binauthz attestations list` verification) to sign Binary Authorization attestations for every container image digest in `var.image_digests`, which [`scripts/render_image_digests.sh`](../../scripts/render_image_digests.sh) renders per deployment for exactly the images the profile deploys (no committed digests, POAM-2026-131).
 
 **Local Workstation KMS Verification:**
-- In [`tests/conftest.py`](../../tests/conftest.py), running live client test commands (`--run-integration` / `--run-e2e`) with `CAGE_ENV=test` allows the test harness to use software-backed signing for local assertions while directing HTTP traffic to live cluster endpoints (`BACKEND_URL=http://localhost:8081`, `GATEWAY_URL=http://localhost:8080`; hermetic runs keep `GATEWAY_URL` unset).
+- In [`tests/conftest.py`](../../tests/conftest.py), `--run-integration` enables **cluster-bound `@pytest.mark.integration` tests** (non-cluster OPA/Redis and Node conformance suites use `--run-service-integration` and `--run-toolchain-integration`, which do not read `ConfigMap/cage-deployment`). Running `--run-integration` or `--run-e2e` with `CAGE_ENV=test` allows the test harness to use software-backed signing for local assertions while directing HTTP traffic to live cluster endpoints (`BACKEND_URL=http://localhost:8081`, `GATEWAY_URL=http://localhost:8080`; hermetic runs keep `GATEWAY_URL` unset).
 - To verify Gateway responses signed by the live cluster's `gateway-seal` KMS key, fetch the public key via the Gateway JWKS endpoint (`curl -s http://localhost:8080/governance/.well-known/jwks.json`) or extract the cached PEM from the pod:
   ```bash
   kubectl exec -n governance-stack deploy/gateway -c gateway -- cat /tmp/kms_governance_public.pem > /tmp/kms_governance_public.pem
@@ -197,7 +242,7 @@ Asymmetric signing keys (`EC_SIGN_P256_SHA256`) live in keyring `cage-signing-<e
   - `GET /health`, `GET /healthz`, `GET /metrics`, `GET /governance/jwks`, `GET /governance/.well-known/jwks.json`
 - **Identity-Gated Routes** (all governance evaluation, chat, and actuator routes):
   - Require verified Linkerd mTLS client identity `l5d-client-id: cage-advisor-sa.governance-stack.serviceaccount.identity.linkerd.cluster.local`.
-  - Direct requests over `kubectl port-forward` to gated `/v1/*` or `/governance/evaluate` endpoints without the trusted identity header (or sent from an untrusted pod in-cluster) fail closed with `403 Forbidden`. End-to-end user flows should either traverse `governed-financial-advisor` (`http://localhost:8081`, which calls `gateway` in-mesh as `cage-advisor-sa`) or pass the expected identity header when testing `WorkloadIdentityMiddleware` directly in non-mesh local harnesses.
+  - Direct requests over `kubectl port-forward` to gated `/v1/*`, `/governance/validate-action`, or `/governance/policy-precheck` endpoints without the trusted identity header (or sent from an untrusted pod in-cluster) fail closed with `403 Forbidden`. End-to-end user flows should either traverse `governed-financial-advisor` (`http://localhost:8081`, which calls `gateway` in-mesh as `cage-advisor-sa`) or pass the expected identity header when testing `WorkloadIdentityMiddleware` directly in non-mesh local harnesses.
 
 ---
 
@@ -216,26 +261,20 @@ On multi-core developer workstations, `-n auto` spawns 16+ parallel pytest worke
 
 ## 5. Canonical Live Test Invocations
 
-### Full Test Suite (Unit + Live Integration):
+### Integration-Marked Live Tests Only (Cluster / macOS Sanctioned Path):
 ```bash
+# On macOS (POAM-2026-285 Option B): export CAGE_ALLOW_MACOS_TESTS=1 and impersonate
+# cage-live-verifier@<project>.iam.gserviceaccount.com (ADC + CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT).
+# Hermetic [unit, local], service_integration, and toolchain_integration suites stay on vm-gate / CI.
 source .env && \
 export COMPLIANCE_BRIDGE_URL=http://localhost:3002 \
        BACKEND_URL=http://localhost:8081 \
        LANGFUSE_HOST=http://localhost:3001 \
        CAGE_API_KEY=cage-staging-test-key \
-       CAGE_ENV=test && \
-uv run pytest tests/ --run-integration -n 4 --dist loadscope --no-cov -p no:langsmith -p no:langsmith_plugin --tb=short
-```
-
-### Integration-Marked Tests Only:
-```bash
-source .env && \
-export COMPLIANCE_BRIDGE_URL=http://localhost:3002 \
-       BACKEND_URL=http://localhost:8081 \
-       LANGFUSE_HOST=http://localhost:3001 \
-       CAGE_API_KEY=cage-staging-test-key \
-       CAGE_ENV=test && \
-uv run pytest tests/ -m integration --run-integration -n 2 --dist loadscope --no-cov -p no:langsmith -p no:langsmith_plugin --tb=short
+       CAGE_ENV=test \
+       CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT="cage-live-verifier@${GOOGLE_CLOUD_PROJECT}.iam.gserviceaccount.com" \
+       GOOGLE_APPLICATION_CREDENTIALS=/path/to/impersonated-live-verifier-adc.json && \
+CAGE_ALLOW_MACOS_TESTS=1 uv run pytest tests/ -m "integration and not local and not unit" --run-integration -n 2 --dist loadscope --no-cov -p no:langsmith -p no:langsmith_plugin --tb=short
 ```
 
 ### Single Integration Test File:
@@ -302,7 +341,7 @@ External partner integration tests hitting third-party vendor APIs are tagged wi
 
 ### Partner Test Execution
 
-Running `uv run pytest tests/ --run-integration` or `-m integration` **excludes** partner tests by default. `--run-partner-integration` enables the `partner_integration` tests, including their `live_external` marker ([`selection_flags.py`](../../tests/fixtures/selection_flags.py)); `--run-live-external` enables every `live_external` test.
+Running `uv run pytest tests/ --run-integration` or `-m integration` **excludes** partner (`partner_integration`), container/service (`service_integration`), and local-toolchain (`toolchain_integration`) tests by default. `--run-partner-integration` enables the `partner_integration` tests, including their `live_external` marker ([`selection_flags.py`](../../tests/fixtures/selection_flags.py)); `--run-live-external` enables every `live_external` test.
 
 **Local execution with credentials:**
 
@@ -394,7 +433,7 @@ The live check (no `--dry-run`, `--posture staging` or `--posture production`) q
 - `APAC_MAS` → `asia-southeast1`
 
 ### 3. Live GKE Testing
-Live dual-pipeline attestation, trace verification, and SLA timing are validated against live GKE clusters via port-forwarding ([`scripts/port_forward_staging.sh`](../../scripts/port_forward_staging.sh), forwarding ports `3000` and `3001`) with `uv run pytest tests/ --run-integration`. Local offline tests must keep telemetry tracing disabled (`-p no:langsmith -p no:langsmith_plugin`, `LANGCHAIN_TRACING_V2=false`, `LANGSMITH_TRACING=false`).
+Live dual-pipeline attestation, trace verification, and SLA timing are validated against live GKE clusters via port-forwarding ([`scripts/port_forward_staging.sh`](../../scripts/port_forward_staging.sh), forwarding ports `3000` and `3001`) with `uv run pytest tests/ -m integration --run-integration` (containerized OPA/Redis and Node conformance suites run separately via `--run-service-integration` and `--run-toolchain-integration`). Local offline tests must keep telemetry tracing disabled (`-p no:langsmith -p no:langsmith_plugin`, `LANGCHAIN_TRACING_V2=false`, `LANGSMITH_TRACING=false`).
 
 ---
 
@@ -541,11 +580,11 @@ uv run python scripts/test_live_gke_services.py
 # Step 6: Live trade-governance e2e (in-cluster meshed Job running tests/e2e/)
 REGISTRY_URL=<registry> make test-gke-e2e
 
-# Step 7: OPA Rego governance policies against live cluster OPA (20/20 checks)
-uv run pytest tests/test_trade_governance_rego.py --run-integration -v
+# Step 7: OPA Rego governance policies against live OPA endpoint (12 checks; service_integration)
+uv run pytest tests/test_trade_governance_rego_live.py --run-service-integration -v
 
-# Step 8: Redis durability, maxmemory=noeviction, and namespace isolation
-uv run pytest tests/test_redis_eviction_envelope.py --run-integration -v
+# Step 8: Redis durability, maxmemory=noeviction, and namespace isolation (service_integration)
+uv run pytest tests/test_redis_eviction_envelope.py --run-service-integration -v
 
 # Step 9: Compliance Bridge & MCP live tool execution (constrained concurrency)
 uv run pytest tests/test_compliance_bridge_smoke.py tests/test_trades_mcp.py tests/test_evaluator_mcp.py --run-integration -v
@@ -583,16 +622,38 @@ bash scripts/port_forward_staging.sh --stop
 
 ### Verifying Dataplane V2 + `FQDNNetworkPolicy` Egress Enforcement (POAM-2026-082)
 
-[`infra/targets/gcp-gke/network_policy.tf`](../../infra/targets/gcp-gke/network_policy.tf) enforces default-deny egress (`default-deny-egress`) across `governance-stack`, restricting DNS (`:53`) strictly to `kube-dns`, `node-local-dns`, and `169.254.169.254/32` and allowing external `:443` egress only through per-workload `FQDNNetworkPolicy` resources (`gateway-fqdn-egress`, `reconciler-fqdn-egress`, `compliance-bridge-fqdn-egress`, `vllm-fqdn-egress`, `langfuse-fqdn-egress`). Any change to `network_policy_spec_hash` triggers a pod rollout via the `cage.io/network-policy-hash` pod template annotation so pre-existing sockets are terminated.
+[`infra/targets/gcp-gke/network_policy.tf`](../../infra/targets/gcp-gke/network_policy.tf) enforces default-deny egress (`default-deny-egress`) across `governance-stack`, restricting DNS (`:53`) strictly to `kube-dns`, `node-local-dns`, and `169.254.169.254/32` and allowing external `:443` egress only through per-workload `FQDNNetworkPolicy` resources (`gateway-fqdn-egress`, `reconciler-fqdn-egress`, `compliance-bridge-fqdn-egress`, `vllm-fqdn-egress`, `langfuse-fqdn-egress`). Any change to `network_policy_spec_hash` triggers a pod rollout via the `cage.io/network-policy-hash` pod template annotation so pre-existing sockets are terminated. Recorded live staging probe output (`cilium monitor` drops + TLS handshakes for `SC-7` claim `p7000001-plat-sc7-8000-platform0001`) lives in [`SC7_EGRESS_PROBE_LOG.md`](SC7_EGRESS_PROBE_LOG.md).
 
 To verify live egress enforcement from `gateway`:
 ```bash
 # Confirm FQDNNetworkPolicy resources are active in governance-stack
 kubectl get fqdnnetworkpolicy -n governance-stack
 
-# Allowed FQDN (cloudkms.googleapis.com:443) succeeds; unlisted domain (huggingface.co:443) times out
-kubectl exec -n governance-stack deploy/gateway -c gateway -- \
-  python3 -c "import socket; s = socket.create_connection(('cloudkms.googleapis.com', 443), timeout=5); s.close(); print('KMS egress OK')"
+# Allowed FQDN (cloudkms.googleapis.com:443) completes TLS; unlisted domain (huggingface.co:443)
+# fails with SSLEOFError when Cilium/anetd drops the upstream SYN.
+# Note: bare socket.create_connection() gives a false positive inside Linkerd-meshed pods because
+# linkerd-init iptables REDIRECT completes the local TCP handshake with linkerd-proxy (127.0.0.1:4140)
+# before linkerd-proxy opens the upstream eth0 connection.
+kubectl exec -n governance-stack deploy/gateway -c gateway -- python3 -c "
+import ssl, socket
+for host in ('cloudkms.googleapis.com', 'huggingface.co'):
+    try:
+        with socket.create_connection((host, 443), timeout=5) as s:
+            with ssl.create_default_context().wrap_socket(s, server_hostname=host) as tls:
+                print(f'{host}: ALLOWED ({tls.version()})')
+    except Exception as exc:
+        print(f'{host}: BLOCKED ({type(exc).__name__}: {exc})')
+"
+
+# Confirm direct eBPF enforcement in Cilium/anetd (SSLEOFError alone can have non-policy causes).
+# Resolve the gateway pod's CiliumEndpoint ID and co-located anetd pod, then capture policy verdicts/drops
+# while re-running the TLS probe above; expect `action deny ... identity <id>->world` + `xx drop (Policy denied)`:
+GW_POD=$(kubectl get pod -n governance-stack -l app=gateway -o jsonpath='{.items[0].metadata.name}')
+GW_NODE=$(kubectl get pod -n governance-stack "$GW_POD" -o jsonpath='{.spec.nodeName}')
+GW_EP_ID=$(kubectl get ciliumendpoint -n governance-stack "$GW_POD" -o jsonpath='{.status.id}')
+ANETD_POD=$(kubectl get pod -n kube-system -l k8s-app=cilium --field-selector "spec.nodeName=$GW_NODE" -o jsonpath='{.items[0].metadata.name}')
+kubectl exec -n kube-system "$ANETD_POD" -c cilium-agent -- \
+  timeout 10 cilium monitor --related-to "$GW_EP_ID" -t drop -t policy-verdict
 ```
 
 ---
@@ -657,4 +718,4 @@ See [`infra/targets/gcp-gke/staging.tfvars`](../../infra/targets/gcp-gke/staging
 - The `local`/`unit` marker subset (~90%+ of the test suite) already runs on every push/PR via the existing `pytest-logic` job in all three region postures (`.github/workflows/ci.yml`). A dedicated nightly run of the same markers adds negligible incremental regression-detection value over what is already gated on `main` before merge.
 - Tests that genuinely require live GKE (Memorystore `WAIT 1 100` replication, Linkerd mTLS conformance, Google CAS issuance, `FQDNNetworkPolicy` egress enforcement, live OPA policy evaluation, Langfuse SLA timing, CMEK/pod-restart checks, real vLLM backend accuracy) **cannot be replaced** by a mock-only nightly — these are the `integration` and `live_external`-marked corpus.
 - Existing CI already covers what a nightly would target: `pytest-logic` (mock/unit, every push), `ai600-unit-tests` (red-team mock, every push), `locust-load-test` (nightly load test, `.github/workflows/locust-nightly.yml`).
-- **Practical guidance**: treat `pytest-logic` + `ai600-unit-tests` (GKE-independent, secret-free) as the authoritative daily regression gate. Reserve the live-GKE `integration-smoke` job, manual live runs (`scripts/port_forward_staging.sh` + `uv run pytest tests/ --run-integration` + `make test-mesh`), and **staging lifecycle validation** (`./scripts/staging_lifecycle.sh`) for live-service validation.
+- **Practical guidance**: treat `pytest-logic` + `ai600-unit-tests` (GKE-independent, secret-free) as the authoritative daily regression gate. Reserve `.github/workflows/ci-integration.yml` (manual `workflow_dispatch` with cluster credentials), manual live runs (`scripts/port_forward_staging.sh` + `uv run pytest tests/ -m integration --run-integration` + `make test-mesh`), `make test-service-integration` / `make test-toolchain-integration`, and **staging lifecycle validation** (`./scripts/staging_lifecycle.sh`) for live-service validation.

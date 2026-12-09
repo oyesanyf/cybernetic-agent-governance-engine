@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for agentic scope statement — AI 600-1 §2.5.1, §2.5.4.
+"""Tests for agentic scope statement — AI 600-1 §2.7.
 
 POAM: AI600-004
 Phase: 0 (foundation)
@@ -29,15 +29,6 @@ def disable_seal_strict_mode(monkeypatch):
     Tests use HMAC seals for unit testing, so we disable strict mode.
     """
     monkeypatch.setenv("CAGE_SEAL_STRICT_MODE", "false")
-
-
-# Skip the entire module gracefully when dowhy is not installed (e.g. in CI
-# environments that install only the base dependency group without the
-# [compliance] extra).  The TestCausalGatekeeperAuthorizedActionSpace class
-# imports causal_gatekeeper which transitively requires dowhy.
-pytest.importorskip(
-    "dowhy", reason="dowhy not installed — skipping agentic scope causal tests"
-)
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +124,9 @@ class TestCausalGatekeeperAuthorizedActionSpace:
 
     def test_causal_safety_check_blocks_zero_amount(self):
         """causal_safety_check fails closed (returns False) for zero-amount actions (Defect A5)."""
+        pytest.importorskip(
+            "dowhy", reason="dowhy not installed — skipping agentic scope causal tests"
+        )
         from src.gateway.governance.causal.gatekeeper import causal_safety_check
 
         # Zero amount is invalid/non-positive treatment value — must fail closed
@@ -140,12 +134,12 @@ class TestCausalGatekeeperAuthorizedActionSpace:
         assert result is False
 
     def test_agentic_scope_statement_file_exists(self):
-        """docs/AGENTIC_SCOPE_STATEMENT.md must exist (AI 600-1 §2.5.1 prerequisite)."""
+        """docs/AGENTIC_SCOPE_STATEMENT.md must exist (AI 600-1 §2.7 prerequisite)."""
         import pathlib
 
         scope_doc = pathlib.Path("docs/AGENTIC_SCOPE_STATEMENT.md")
         assert scope_doc.exists(), (
-            "docs/AGENTIC_SCOPE_STATEMENT.md is missing — required for AI 600-1 §2.5.1 "
+            "docs/AGENTIC_SCOPE_STATEMENT.md is missing — required for AI 600-1 §2.7 "
             "and SR 26-2 §3.1 ATO package."
         )
 
@@ -154,7 +148,7 @@ class TestCausalGatekeeperAuthorizedActionSpace:
         control-mapping entry with required regulatory metadata fields.
 
         AGENTIC_SCOPE_STATEMENT was promoted from a plain document-path pointer to a
-        full GovernanceControl entry (SR 26-2 §3.1, AI 600-1 §2.5) so that it can be
+        full GovernanceControl entry (SR 26-2 §3.1, AI 600-1 §2.7) so that it can be
         resolved by ControlRegistry.get_mapping() and appear in SIEM audit trails.
         The document path is captured in the 'description' field.
         """
@@ -166,7 +160,7 @@ class TestCausalGatekeeperAuthorizedActionSpace:
         )
         assert "agentic_scope_statement" in baseline, (
             "US_FED_BASELINE.json must contain 'agentic_scope_statement' field "
-            "(AI 600-1 §2.5.1 prerequisite)."
+            "(AI 600-1 §2.7 prerequisite)."
         )
         entry = baseline["agentic_scope_statement"]
         assert isinstance(entry, dict), (

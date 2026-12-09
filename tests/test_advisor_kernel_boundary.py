@@ -218,16 +218,22 @@ def _client_with(handler) -> object:
     return client
 
 
-def test_gateway_client_has_no_post_hitl_path() -> None:
+def test_gateway_client_has_no_post_hitl_or_legacy_wrapper_paths() -> None:
     from src.governed_financial_advisor.infrastructure.gateway_client import (
         GatewayClient,
     )
 
     assert not hasattr(GatewayClient, "revalidate_post_hitl")
+    assert not hasattr(GatewayClient, "validate_action")
+    assert not hasattr(GatewayClient, "execute_tool")
+    assert not hasattr(GatewayClient, "_set_preview_pin")
+    assert not hasattr(GatewayClient, "_reset_preview_pin")
 
 
 @pytest.mark.asyncio
 async def test_validate_action_returns_require_approval_with_deferred_id() -> None:
+    from cage_client import GovernanceDecision as SdkDecision
+
     seen = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -242,25 +248,27 @@ async def test_validate_action_returns_require_approval_with_deferred_id() -> No
             },
         )
 
-    result = await _client_with(handler).validate_action(
-        "execute_trade", {"amount": 1.0}
+    sdk = await _client_with(handler).sdk_client()
+    result = await sdk.preview(
+        "execute_trade", {"amount": 1.0}, "governed-financial-advisor"
     )
 
-    assert result["verdict"] == "REQUIRE_APPROVAL"
-    assert result["deferred_id"] == "d-1"
-    assert "seal" not in result
+    assert result.decision is SdkDecision.DEFERRED
+    assert result.gateway_verdict == "REQUIRE_APPROVAL"
+    assert result.requires_approval is True
+    assert result.deferred_id == "d-1"
     assert seen["path"] == "/governance/validate-action"
     assert seen["body"]["params"] == {"amount": 1.0}
 
 
 @pytest.mark.asyncio
 async def test_validate_action_unwraps_allow_envelope() -> None:
-    client = _client_with(
+    sdk = await _client_with(
         lambda request: httpx.Response(200, json={"verdict": "ALLOW", "violations": []})
-    )
-    result = await client.validate_action("execute_trade", {})
-    assert result["verdict"] == "ALLOW"
-    assert result["signature"]["algorithm"] == "EdDSA"
+    ).sdk_client()
+    env = await sdk.validate_action("execute_trade", {}, "governed-financial-advisor")
+    assert env.payload["verdict"] == "ALLOW"
+    assert env.signature["algorithm"] == "EdDSA"
 
 
 @pytest.mark.asyncio
@@ -279,8 +287,11 @@ async def test_validate_action_refuses_an_envelope_signed_by_an_unknown_key() ->
             ),
         )
 
+    sdk = await _client_with(handler).sdk_client()
     with pytest.raises(RoutingSealVerificationError):
-        await _client_with(handler).validate_action("execute_trade", {"amount": 1.0})
+        await sdk.validate_action(
+            "execute_trade", {"amount": 1.0}, "governed-financial-advisor"
+        )
 
 
 @pytest.mark.asyncio
@@ -297,13 +308,28 @@ async def test_validate_action_refuses_an_envelope_signed_by_an_unknown_key() ->
             },
         ),
         httpx.Response(200, json={"verdict": "DENIED"}),
+    ],
+    ids=["denied_403", "denied_200"],
+)
+async def test_validate_action_denied_raises_policy_violation(
+    response: httpx.Response,
+) -> None:
+    from cage_client import PolicyViolationException
+
+    sdk = await _client_with(lambda request: response).sdk_client()
+    with pytest.raises(PolicyViolationException):
+        await sdk.validate_action("execute_trade", {}, "governed-financial-advisor")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
         httpx.Response(200, json={"verdict": "APPROVED"}),
         httpx.Response(200, json={"verdict": "REQUIRE_APPROVAL"}),
         httpx.Response(200, json={}),
     ],
     ids=[
-        "denied_403",
-        "denied_200",
         "legacy_approved",
         "approval_without_token",
         "no_verdict",
@@ -312,111 +338,40 @@ async def test_validate_action_refuses_an_envelope_signed_by_an_unknown_key() ->
 async def test_validate_action_without_routable_verdict_raises(
     response: httpx.Response,
 ) -> None:
-    client = _client_with(lambda request: response)
-    with pytest.raises(PermissionError):
-        await client.validate_action("execute_trade", {})
+    from cage_client import CageGatewayError
+
+    sdk = await _client_with(lambda request: response).sdk_client()
+    with pytest.raises(CageGatewayError):
+        await sdk.validate_action("execute_trade", {}, "governed-financial-advisor")
 
 
 @pytest.mark.asyncio
 async def test_validate_action_server_error_raises() -> None:
-    client = _client_with(lambda request: httpx.Response(500))
-    with pytest.raises(httpx.HTTPStatusError):
-        await client.validate_action("execute_trade", {})
+    from cage_client import CageGatewayError
+    from cage_client import GovernanceDecision as SdkDecision
+
+    sdk = await _client_with(lambda request: httpx.Response(500)).sdk_client()
+    preview = await sdk.preview("execute_trade", {}, "governed-financial-advisor")
+    assert preview.decision is SdkDecision.UNAVAILABLE
+    with pytest.raises(CageGatewayError):
+        await sdk.validate_action("execute_trade", {}, "governed-financial-advisor")
 
 
 # ---------------------------------------------------------------------------
-# Advisor /tools/execute forwards governed tools to the gateway
+# The advisor dispatches no tools over HTTP
 # ---------------------------------------------------------------------------
 
 
-def _tools_client():
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
+def test_advisor_has_no_tool_dispatch_module() -> None:
+    """Governed tools run only in the gateway, which admits trusted workloads.
 
-    from src.governed_financial_advisor.infrastructure.auth import require_api_key
-    from src.governed_financial_advisor.tools.api import tools_router
+    The advisor's former ``POST /tools/execute`` router ran gateway tools for
+    any caller its bearer dependency admitted, under the advisor's own mesh
+    identity. Nothing but tests called it, so it is gone rather than guarded.
+    """
+    import importlib.util
 
-    app = FastAPI()
-    app.include_router(tools_router)
-    app.dependency_overrides[require_api_key] = lambda: "test"
-    return TestClient(app)
-
-
-def test_execute_trade_forwards_to_gateway_execute_trade_action() -> None:
-    from src.governed_financial_advisor.tools import api
-
-    gateway = AsyncMock(
-        return_value={"status": "SUCCESS", "output": "EXECUTED: AAPL x 5.0"}
-    )
-    params = {"symbol": "AAPL", "amount": 5.0, "currency": "USD", "confidence": 0.99}
-    with patch.object(api._gateway_client, "execute_tool", gateway):
-        resp = _tools_client().post(
-            "/tools/execute", json={"tool_name": "execute_trade", "params": params}
-        )
-
-    assert resp.json() == {"status": "SUCCESS", "output": "EXECUTED: AAPL x 5.0"}
-    tool_name, forwarded = gateway.await_args.args
-    assert tool_name == "execute_trade_action"
-    assert {
-        k: forwarded[k] for k in ("symbol", "amount", "currency", "confidence")
-    } == params
-
-
-@pytest.mark.parametrize(
-    ("tool", "gateway_tool"),
-    [
-        ("execute_trade", "execute_trade_action"),
-        ("evaluate_policy", "evaluate_policy"),
-        ("simulate_governance_check", "simulate_governance_check"),
-        ("trigger_safety_intervention", "trigger_safety_intervention"),
-    ],
-)
-def test_gateway_tool_error_is_not_reported_as_success(
-    tool: str, gateway_tool: str
-) -> None:
-    from src.governed_financial_advisor.tools import api
-
-    gateway = AsyncMock(return_value={"status": "ERROR", "error": "seal invalid"})
-    params = {
-        "symbol": "AAPL",
-        "amount": 5.0,
-        "currency": "USD",
-        "confidence": 0.99,
-        "action": "execute_trade",
-        "reason": "drawdown breach",
-    }
-    with patch.object(api._gateway_client, "execute_tool", gateway):
-        resp = _tools_client().post(
-            "/tools/execute", json={"tool_name": tool, "params": params}
-        )
-
-    assert resp.json()["status"] == "ERROR"
-    assert gateway.await_args.args[0] == gateway_tool
-
-
-def test_trigger_safety_intervention_forwards_to_gateway() -> None:
-    from src.governed_financial_advisor.tools import api
-
-    gateway = AsyncMock(
-        return_value={"status": "SUCCESS", "output": "INTERVENTION_ACK: System Locked."}
-    )
-    with patch.object(api._gateway_client, "execute_tool", gateway):
-        resp = _tools_client().post(
-            "/tools/execute",
-            json={
-                "tool_name": "trigger_safety_intervention",
-                "params": {"reason": "circuit breaker"},
-            },
-        )
-
-    assert resp.json() == {
-        "status": "SUCCESS",
-        "output": "INTERVENTION_ACK: System Locked.",
-    }
-    assert gateway.await_args.args == (
-        "trigger_safety_intervention",
-        {"reason": "circuit breaker"},
-    )
+    assert importlib.util.find_spec("src.governed_financial_advisor.tools.api") is None
 
 
 def test_finance_plugin_contributes_rail_provider() -> None:
@@ -428,31 +383,27 @@ def test_finance_plugin_contributes_rail_provider() -> None:
     assert isinstance(contribution.rail_providers[0], FinancialRailsProvider)
 
 
-def test_gateway_unreachable_is_an_error() -> None:
-    from src.governed_financial_advisor.tools import api
-
-    gateway = AsyncMock(side_effect=httpx.ConnectError("gateway down"))
-    with patch.object(api._gateway_client, "execute_tool", gateway):
-        resp = _tools_client().post(
-            "/tools/execute",
-            json={
-                "tool_name": "evaluate_policy",
-                "params": {"action": "execute_trade"},
-            },
-        )
-
-    assert resp.json()["status"] == "ERROR"
-
-
 # ---------------------------------------------------------------------------
 # Gateway: REST dispatch reaches plugin-registered tools
 # ---------------------------------------------------------------------------
 
 
-def test_gateway_tools_execute_reaches_plugin_registered_tool() -> None:
+def test_gateway_tools_execute_reaches_plugin_registered_tool(
+    monkeypatch: pytest.MonkeyPatch, connected_evidence_sink: Any
+) -> None:
+    import fakeredis.aioredis
     from fastapi.testclient import TestClient
 
     import src.gateway.server.mcp_tool_server as mod
+    from tests.fixtures.enforcing_bootstrap import install_hermetic_enforcing_bootstrap
+
+    install_hermetic_enforcing_bootstrap(monkeypatch)
+    quarantine_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(mod.app.state, "redis", quarantine_redis, raising=False)
+    monkeypatch.setattr(
+        "src.gateway.governance.quarantine_actuator._default_quarantine_redis",
+        quarantine_redis,
+    )
 
     async def plugin_probe(x: int) -> str:
         return f"probe:{x}"

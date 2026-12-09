@@ -204,7 +204,7 @@ nine, `Approved review or recorded bypass`, passes only on an approving review o
 signed record that the head was unreviewed, and a recorded bypass is not a review
 (`.github/branch-protection-rules.md` §3.1). No ruleset covers `rc-v*` or `release/**`;
 create one before creating such a branch. Release tags
-(`v*`, `client-v*`) cannot be deleted, moved or force-pushed.
+(`v*`, `client-v*`, `conformance-v*`) cannot be deleted, moved or force-pushed.
 
 The local pre-push hook refuses pushes to `main`, and to `rc-v*` through its branch-name check, whichever branch is checked out. Tags pass, so step 3 of the release process works from `main`. The hook runs only where it is installed; the rulesets are what GitHub enforces.
 
@@ -227,7 +227,7 @@ This repo uses a single generic Cloud Build template ([`deployment/docker/cloudb
 
 | File | Scope | Required Substitutions |
 |---|---|---|
-| [`cloudbuild.image.yaml`](deployment/docker/cloudbuild.image.yaml) | `gateway`, `governed-financial-advisor`, `compliance-bridge`, `nemo-guardrails`, `agentsight-ui`, `cage-opa` | `_IMAGE_NAME`, `_DOCKERFILE`, `_SHORT_SHA` |
+| [`cloudbuild.image.yaml`](deployment/docker/cloudbuild.image.yaml) | `gateway`, `governed-financial-advisor`, `compliance-bridge`, `nemo-guardrails`, `cage-opa` | `_IMAGE_NAME`, `_DOCKERFILE`, `_SHORT_SHA` |
 | [`cloudbuild.vllm.yaml`](deployment/docker/cloudbuild.vllm.yaml) | `vllm-streamer` (`E2_HIGHCPU_32`, 40-minute timeout) | `_SHORT_SHA` |
 | [`cloudbuild.lula.yaml`](deployment/docker/cloudbuild.lula.yaml) | `lula` (`0.16.0`) | `_SHORT_SHA` |
 
@@ -253,7 +253,8 @@ gcloud builds submit --config=deployment/docker/cloudbuild.image.yaml \
 
 ### Path B — `scripts/build_images.sh` (full-stack fan-out, pre-deploy)
 
-[`scripts/build_images.sh`](scripts/build_images.sh) builds first-party services in parallel by submitting [`deployment/docker/cloudbuild.image.yaml`](deployment/docker/cloudbuild.image.yaml) (and [`deployment/docker/cloudbuild.vllm.yaml`](deployment/docker/cloudbuild.vllm.yaml)) across `name|dockerfile` pairs. `IMAGES` selects which; the default is all six: advisor, vLLM streamer, gateway, AgentSight UI, compliance bridge and NeMo Guardrails. It captures the short git SHA from `git rev-parse --short HEAD` and refuses to run outside a git checkout. `MIRROR_THIRD_PARTY_IMAGES` (default `true`) also mirrors and attests third-party images via [`scripts/mirror_and_attest_images.sh`](scripts/mirror_and_attest_images.sh).
+[`scripts/build_images.sh`](scripts/build_images.sh) builds first-party services in parallel by submitting [`deployment/docker/cloudbuild.image.yaml`](deployment/docker/cloudbuild.image.yaml) (and [`deployment/docker/cloudbuild.vllm.yaml`](deployment/docker/cloudbuild.vllm.yaml)) across `name|dockerfile` pairs. `IMAGES` selects which; the default is all five: advisor, vLLM streamer, gateway, compliance bridge and NeMo Guardrails. It captures the short git SHA from `git rev-parse --short HEAD` and refuses to run outside a git checkout. `MIRROR_THIRD_PARTY_IMAGES` (default `true`) also mirrors and attests third-party images via [`scripts/mirror_and_attest_images.sh`](scripts/mirror_and_attest_images.sh).
+
 
 [`deploy_all.sh`](deploy_all.sh) calls this script for every `gcp-gke` deploy with the images the profile deploys. It then renders their digests with [`scripts/render_image_digests.sh`](scripts/render_image_digests.sh) into a gitignored var file, and only then plans. No digest is committed (POAM-2026-131).
 
@@ -293,7 +294,6 @@ They are **not in conflict** — both submit [`deployment/docker/cloudbuild.imag
 - **Python** ≥ 3.10, < 3.13
 - **[uv](https://docs.astral.sh/uv/)** (recommended package manager) or `pip`
 - **Docker** and **Docker Compose** (for local infrastructure)
-- **Node.js** ≥ 18 and **npm** (for `src/agentsight-ui/` frontend)
 
 ### Python Setup
 
@@ -354,14 +354,6 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up
 curl http://localhost:8080/health
 ```
 
-### Frontend Setup (AgentSight UI)
-
-```bash
-cd src/agentsight-ui
-npm install
-npm run dev
-```
-
 ---
 
 ## Code Style
@@ -382,15 +374,6 @@ uv run mypy src/ --ignore-missing-imports
 ```
 
 All Python source files under `src/` **must** include the Apache 2.0 license header (see [License Headers](#license-headers) below). The CI `license-check` job enforces this.
-
-### TypeScript / JavaScript
-
-The `src/agentsight-ui/` frontend uses **ESLint** with the config in [`src/agentsight-ui/eslint.config.js`](src/agentsight-ui/eslint.config.js).
-
-```bash
-cd src/agentsight-ui
-npm run lint
-```
 
 ### License Headers
 

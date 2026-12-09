@@ -171,6 +171,13 @@ def test_finance_plugin_contributes_causal_tier_when_opted_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("CAGE_CAUSAL_TIER_ENABLED", "true")
+    monkeypatch.setenv("CAUSAL_GATEKEEPER_STRICT_MODE", "true")
+    monkeypatch.setenv("CAGE_TELEMETRY_PROVIDER", "remote")
+    monkeypatch.setenv("TELEMETRY_HOST", "https://telemetry.cage.test")
+    monkeypatch.setenv("TELEMETRY_PUBLIC_KEY", "test-gateway-telemetry-pub")
+    monkeypatch.setenv("TELEMETRY_SECRET_KEY", "test-gateway-telemetry-sec")
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
     governor = _assemble(FinanceCagePlugin())
     assert set(_domain_stage_names(governor)) == {
         "trade_confidence",
@@ -205,16 +212,38 @@ async def test_kinematic_barrier_without_cbf_refuses(hook: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_physical_ai_plugin_denies_governed_action_end_to_end() -> None:
+async def test_physical_ai_plugin_denies_governed_action_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import MagicMock, patch
+
+    from src.cage_physical_ai.ground_truth import (
+        SimulatedSpatialSensorProvider,
+        SimulatedTorqueSensorProvider,
+        SimulatedVelocitySensorProvider,
+    )
+    from src.gateway.governance.reconciliation.daemon import GroundTruthReconciler
+    from tests.fixtures.enforcing_bootstrap import install_hermetic_enforcing_bootstrap
 
     fakeredis_sync = pytest.importorskip("fakeredis")
     fakeredis = pytest.importorskip("fakeredis.aioredis")
 
     server = fakeredis_sync.FakeServer()
-    sync_redis = fakeredis_sync.FakeRedis(server=server, decode_responses=True)
+    boot = install_hermetic_enforcing_bootstrap(monkeypatch, redis_server=server)
+    sync_redis = boot.sync_redis
     fake_redis = fakeredis.FakeRedis(server=server, decode_responses=True)
     mock_redis_mod = MagicMock(get_raw_client=MagicMock(return_value=fake_redis))
+
+    for provider in (
+        SimulatedSpatialSensorProvider(),
+        SimulatedVelocitySensorProvider(),
+        SimulatedTorqueSensorProvider(),
+    ):
+        GroundTruthReconciler(
+            provider=provider,
+            redis_client=sync_redis,
+            signer=boot.reconciler_signer,
+        ).reconcile_once()
 
     governor = _assemble(PhysicalAICagePlugin())
     kinematic = [

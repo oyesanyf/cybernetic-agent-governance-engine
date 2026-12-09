@@ -28,15 +28,20 @@ Governance pipeline applied here:
      are built on demand.
   4. ISO 42001 evidence stamps.
   5. Forward to vLLM backend.
-  6. Output scanning / PII masking before returning: the NeMo output rail
-     when semantic rails are on (it applies ``scrub_pii()`` first), else the
-     same deterministic ``scrub_pii()`` pass alone.
-     For streaming: collect full response, filter, then return.
+  6. Output allowlist and PII masking before returning. The response is
+     rebuilt from the egress allowlist in ``completion_egress``: every
+     returned text field passes the NeMo output rail when semantic rails are
+     on (it applies ``scrub_pii()`` first), else the same deterministic
+     ``scrub_pii()`` pass alone, and every field outside the allowlist is
+     dropped. For streaming: collect the full upstream stream, assemble and
+     sanitize it the same way, then emit newly serialized SSE frames. Upstream
+     bytes are never returned.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -52,6 +57,7 @@ import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 from src.gateway.governance.evidence.stream import EvidenceChainUnavailableError
 from src.gateway.governance.inference_backend import (
@@ -62,13 +68,24 @@ from src.gateway.governance.inference_backend import (
 )
 from src.gateway.governance.iso_control import stamp_iso_control
 from src.gateway.governance.text_filter import ac_keyword_scan
-from src.gateway.governance.token_quota_proxy import _get_token_quota_proxy
+from src.gateway.governance.token_quota_proxy import (
+    QuotaCheckResult,
+    QuotaExceededError,
+    _get_token_quota_proxy,
+)
 from src.gateway.governance.uca_logger import _get_uca_logger
 from src.gateway.infrastructure.config_manager import config_manager
 from src.gateway.infrastructure.privacy import scrub_pii
 from src.gateway.observability.attributes import (
     SPAN_ATTR_CONTENT_INPUT_LENGTH,
     SPAN_ATTR_CONTENT_OUTPUT_LENGTH,
+)
+from src.gateway.server.completion_egress import (
+    StreamAssembler,
+    completion_text_length,
+    encode_sse_frames,
+    sanitize_completion,
+    sanitize_stream,
 )
 
 logger = logging.getLogger("Gateway.InferenceProxy")
@@ -144,6 +161,85 @@ def _iter_sse_data_payloads(raw_stream: str) -> list[str]:
 
 def _reject_non_finite_json(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant {token!r} is not permitted")
+
+
+_ALLOWED_CHAT_COMPLETION_TOP_KEYS = frozenset(
+    {
+        "model",
+        "messages",
+        "prompt",
+        "system",
+        "stream",
+        "stream_options",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "typical_p",
+        "n",
+        "best_of",
+        "use_beam_search",
+        "length_penalty",
+        "early_stopping",
+        "max_tokens",
+        "max_completion_tokens",
+        "min_tokens",
+        "stop",
+        "stop_token_ids",
+        "include_stop_str_in_output",
+        "ignore_eos",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "logit_bias",
+        "logprobs",
+        "top_logprobs",
+        "prompt_logprobs",
+        "user",
+        "seed",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "functions",
+        "function_call",
+        "response_format",
+        "reasoning_effort",
+        "include_reasoning",
+        "store",
+        "metadata",
+        "modalities",
+        "audio",
+        "prediction",
+        "service_tier",
+        "web_search_options",
+        "guided_json",
+        "guided_regex",
+        "guided_choice",
+        "guided_grammar",
+        "guided_decoding_backend",
+        "guided_whitespace_pattern",
+        "structural_tag",
+        "structured_outputs",
+        "chat_template",
+        "chat_template_kwargs",
+        "add_generation_prompt",
+        "continue_final_message",
+        "echo",
+        "spaces_between_special_tokens",
+        "truncate_prompt_tokens",
+        "skip_special_tokens",
+        "lora_request",
+        "priority",
+        "kv_transfer_params",
+        "vllm_xargs",
+        "extra_body",
+        "thread_id",
+        "trace_id",
+        "session_id",
+        "conversation_id",
+        "agent_id",
+    }
+)
 
 
 async def _read_validated_chat_body(
@@ -232,14 +328,32 @@ async def _read_validated_chat_body(
                 "message": "Request body must be a JSON object",
             },
         )
-    if "messages" in parsed and not isinstance(parsed.get("messages"), list):
+    unknown_top_keys = sorted(
+        str(k)[:64] for k in parsed if k not in _ALLOWED_CHAT_COMPLETION_TOP_KEYS
+    )
+    if unknown_top_keys:
         return None, JSONResponse(
             status_code=400,
             content={
                 "error": "invalid_request_error",
-                "message": "messages must be a list",
+                "message": (
+                    f"Unsupported top-level request field(s): "
+                    f"{', '.join(unknown_top_keys[:10])}"
+                ),
             },
         )
+    if "messages" in parsed:
+        raw_messages = parsed.get("messages")
+        if not isinstance(raw_messages, list) or any(
+            not isinstance(item, dict) for item in raw_messages
+        ):
+            return None, JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_request_error",
+                    "message": "messages must be a list of message objects",
+                },
+            )
     if (
         "stream_options" in parsed
         and parsed.get("stream_options") is not None
@@ -309,11 +423,90 @@ def _compute_token_reservation(body: dict[str, Any], scannable_prompt_text: str)
     explicit_max = max(explicit_limits)
     if explicit_max == 0:
         return prompt_estimate
-    return explicit_max * num_choices
+    return prompt_estimate + (explicit_max * num_choices)
+
+
+def _resolve_quota_session_id(
+    agent_id: str, request: Request, body: dict[str, Any]
+) -> str:
+    """Build a collision-resistant quota scope key for ``agent_id`` + session/thread."""
+    candidates: tuple[Any, ...] = (
+        request.headers.get("x-cage-thread-id"),
+        request.headers.get("x-cage-session-id"),
+        body.get("thread_id"),
+        body.get("session_id"),
+        body.get("conversation_id"),
+    )
+    for raw in candidates:
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned:
+                digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+                return f"{agent_id}:s:{digest}"
+    return agent_id
+
+
+def _supports_workload_id_kwarg(fn: Any) -> bool:
+    """Return True if *fn* accepts ``workload_id=...`` (or ``**kwargs``)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if "workload_id" in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+async def _check_quota_step(
+    quota_session_id: str, agent_id: str, token_delta: int
+) -> Any:
+    quota_proxy = _get_token_quota_proxy()
+    check_fn = quota_proxy.check_and_increment
+    if quota_session_id != agent_id and _supports_workload_id_kwarg(check_fn):
+        return await check_fn(
+            agent_id=quota_session_id,
+            token_delta=token_delta,
+            workload_id=agent_id,
+        )
+    return await check_fn(
+        agent_id=quota_session_id,
+        token_delta=token_delta,
+    )
+
+
+async def _rollback_quota_step(
+    quota_session_id: str, agent_id: str, reserved_tokens: int
+) -> None:
+    quota_proxy = _get_token_quota_proxy()
+    rollback_fn = quota_proxy.rollback_step
+    if quota_session_id != agent_id and _supports_workload_id_kwarg(rollback_fn):
+        await rollback_fn(
+            quota_session_id,
+            reserved_tokens=reserved_tokens,
+            workload_id=agent_id,
+        )
+        return
+    await rollback_fn(quota_session_id, reserved_tokens=reserved_tokens)
+
+
+async def _shielded_quota_rollback(
+    quota_session_id: str, agent_id: str, reserved_tokens: int
+) -> None:
+    """Run quota rollback shielded from task cancellation on BaseException."""
+    try:
+        await asyncio.shield(
+            _rollback_quota_step(quota_session_id, agent_id, reserved_tokens)
+        )
+    except asyncio.CancelledError:
+        pass
 
 
 async def _reconcile_actual_usage(
-    agent_id: str, reserved_tokens: int, usage: Any
+    quota_session_id: str,
+    reserved_tokens: int,
+    usage: Any,
+    *,
+    workload_id: str | None = None,
 ) -> None:
     """Reconcile reserved token quota against actual vLLM usage.total_tokens when present."""
     if not isinstance(usage, dict):
@@ -328,78 +521,21 @@ async def _reconcile_actual_usage(
     quota_proxy = _get_token_quota_proxy()
     reconcile_fn = getattr(quota_proxy, "reconcile_actual_tokens", None)
     if callable(reconcile_fn):
-        res = reconcile_fn(agent_id, reserved_tokens, total_tokens)
+        if (
+            workload_id
+            and workload_id != quota_session_id
+            and _supports_workload_id_kwarg(reconcile_fn)
+        ):
+            res = reconcile_fn(
+                quota_session_id,
+                reserved_tokens,
+                total_tokens,
+                workload_id=workload_id,
+            )
+        else:
+            res = reconcile_fn(quota_session_id, reserved_tokens, total_tokens)
         if inspect.isawaitable(res):
             await res
-
-
-def _build_redacted_sse_bytes(
-    *,
-    stream_id: str,
-    created: int,
-    model_id: str,
-    sanitized_choices: list[dict[str, Any]],
-    usage: dict[str, Any] | None,
-) -> list[bytes]:
-    """Encode sanitized streaming choices as valid OpenAI chat.completion.chunk SSE frames."""
-    frames: list[bytes] = []
-    delta_choices: list[dict[str, Any]] = []
-    finish_choices: list[dict[str, Any]] = []
-    for item in sanitized_choices:
-        idx = int(item["index"])
-        delta_obj: dict[str, Any] = {"role": "assistant"}
-        if item.get("reasoning_content") is not None:
-            delta_obj["reasoning_content"] = item["reasoning_content"]
-        if item.get("content") is not None:
-            delta_obj["content"] = item["content"]
-        if item.get("tool_calls"):
-            tc_deltas: list[dict[str, Any]] = []
-            for tc_pos, tc in enumerate(item["tool_calls"]):
-                tc_deltas.append(
-                    {
-                        "index": tc_pos,
-                        "id": tc["id"],
-                        "type": tc.get("type", "function"),
-                        "function": tc["function"],
-                    }
-                )
-            delta_obj["tool_calls"] = tc_deltas
-        delta_choices.append(
-            {
-                "index": idx,
-                "delta": delta_obj,
-                "finish_reason": None,
-            }
-        )
-        finish_choices.append(
-            {
-                "index": idx,
-                "delta": {},
-                "finish_reason": item.get("finish_reason") or "stop",
-            }
-        )
-
-    content_chunk: dict[str, Any] = {
-        "id": stream_id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model_id,
-        "choices": delta_choices,
-    }
-    frames.append(f"data: {json.dumps(content_chunk)}\n\n".encode())
-
-    finish_chunk: dict[str, Any] = {
-        "id": stream_id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model_id,
-        "choices": finish_choices,
-    }
-    if isinstance(usage, dict):
-        finish_chunk["usage"] = usage
-    frames.append(f"data: {json.dumps(finish_chunk)}\n\n".encode())
-    frames.append(b"data: [DONE]\n\n")
-    return frames
 
 
 def _safe_error_response(exc: Exception, status_code: int = 500) -> dict:
@@ -411,6 +547,17 @@ def _safe_error_response(exc: Exception, status_code: int = 500) -> dict:
     correlation_id = str(_uuid.uuid4())
     logger.error("Request failed [correlation_id=%s]", correlation_id, exc_info=exc)
     return {"error": "Internal server error", "correlation_id": correlation_id}
+
+
+def _canonical_uuid(value: Any) -> str | None:
+    """Return *value* if it is a canonical UUID string, else None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = _uuid.UUID(value)
+    except ValueError:
+        return None
+    return value if str(parsed) == value else None
 
 
 # ---------------------------------------------------------------------------
@@ -473,6 +620,15 @@ def _map_upstream_error_status(upstream_status: int) -> int:
     return 502
 
 
+class UpstreamStreamingBackendError(Exception):
+    """Typed out-of-band signal for upstream HTTP >= 400 streaming responses."""
+
+    def __init__(self, upstream_status: int, correlation_id: str) -> None:
+        self.upstream_status = upstream_status
+        self.correlation_id = correlation_id
+        super().__init__(f"Upstream inference error {upstream_status}")
+
+
 async def _stream_vllm(
     target_url: str,
     body: dict[str, Any],
@@ -480,7 +636,14 @@ async def _stream_vllm(
     span: Any = None,
     request_start_ns: int = 0,
 ) -> AsyncIterator[bytes]:
-    """Proxy a streaming SSE response from vLLM to the client verbatim.
+    """Read the upstream SSE response for the proxy to buffer and re-serialize.
+
+    The bytes this yields never reach the client: ``chat_completions``
+    buffers them, parses each ``data:`` payload and returns frames that
+    :func:`~src.gateway.server.completion_egress.encode_sse_frames` builds
+    from the allowlisted, masked completion. Upstream HTTP ``>= 400`` status
+    codes raise :class:`UpstreamStreamingBackendError` out-of-band rather than
+    injecting synthetic frames onto the SSE stream (``POAM-2026-237``).
 
     When *span* and *request_start_ns* are provided, captures the time-to-
     first-token (TTFT) on the first non-empty chunk and records it on the span
@@ -504,13 +667,10 @@ async def _stream_vllm(
                 correlation_id,
                 scrub_pii(error_body.decode(errors="replace")[:200]),
             )
-            err_event = {
-                "error": f"vLLM backend error {resp.status_code}",
-                "status_code": int(resp.status_code),
-                "correlation_id": correlation_id,
-            }
-            yield f"data: {json.dumps(err_event)}\n\n".encode()
-            return
+            raise UpstreamStreamingBackendError(
+                upstream_status=int(resp.status_code),
+                correlation_id=correlation_id,
+            )
         async for chunk in resp.aiter_bytes():
             if chunk:
                 # ── TTFT capture ───────────────────────────────────────
@@ -643,16 +803,28 @@ async def _mask_json_value(rails: Any, value: Any) -> tuple[Any, bool]:
     if isinstance(value, dict):
         modified = False
         out_dict: dict[str, Any] = {}
-        for key, item in value.items():
+        for idx, (key, item) in enumerate(value.items()):
+            raw_key = str(key)
+            raw_scrubbed = scrub_pii(raw_key)
+            scrubbed_key = (
+                raw_scrubbed if isinstance(raw_scrubbed, str) else str(raw_scrubbed)
+            )
+            final_key = scrubbed_key
+            if final_key in out_dict:
+                suffix = idx
+                while f"{scrubbed_key}_{suffix}" in out_dict:
+                    suffix += 1
+                final_key = f"{scrubbed_key}_{suffix}"
+            key_mod = final_key != raw_key
             new_item, item_mod = await _mask_json_value(rails, item)
-            out_dict[str(key)] = new_item
-            modified = modified or item_mod
+            out_dict[final_key] = new_item
+            modified = modified or key_mod or item_mod
         return out_dict, modified
     return value, False
 
 
 async def _mask_tool_arguments(rails: Any, raw_args: str) -> tuple[str, bool]:
-    """Sanitize ``tool_calls[].function.arguments`` without corrupting JSON numbers.
+    """Sanitize a tool-call or legacy function-call ``arguments`` string.
 
     ``scrub_pii`` replaces bare 9-to-16-digit sequences with unquoted tokens
     such as ``[REDACTED-PHONE-UCA-3]``, which breaks valid JSON numeric fields
@@ -672,6 +844,89 @@ async def _mask_tool_arguments(rails: Any, raw_args: str) -> tuple[str, bool]:
     return json.dumps(sanitized), True
 
 
+class _ProxyMasker:
+    """The masking primitives above, bound to one request's rails.
+
+    Implements :class:`~src.gateway.server.completion_egress.EgressMasker`.
+    Text and arguments go through :func:`_mask_output` (the output rail, or
+    ``scrub_pii()`` alone when rails are off). Identifiers get ``scrub_pii()``
+    only: the LLM rail could rewrite a tool-call id the client must echo back.
+    """
+
+    def __init__(self, rails: Any) -> None:
+        self._rails = rails
+
+    async def text(self, value: str) -> str:
+        masked = await _mask_output(self._rails, value)
+        return masked if isinstance(masked, str) else str(masked)
+
+    async def arguments(self, value: str) -> str:
+        masked, _ = await _mask_tool_arguments(self._rails, value)
+        return masked
+
+    def identifier(self, value: str) -> str:
+        scrubbed = scrub_pii(value)
+        return scrubbed if isinstance(scrubbed, str) else str(scrubbed)
+
+
+_BINARY_CONTENT_KEYS = frozenset({"image_url", "input_audio", "audio", "file", "data"})
+_MSG_HANDLED_OR_STRUCTURAL_KEYS = frozenset(
+    {
+        "role",
+        "content",
+        "reasoning_content",
+        "reasoning",
+        "refusal",
+        "name",
+        "tool_calls",
+        "function_call",
+        "tool_call_id",
+        "id",
+        "type",
+        "audio",
+    }
+)
+
+
+def _iter_nonbinary_string_leaves(value: Any, fragments: list[str]) -> None:
+    """Append string leaves from nested dict/list values while skipping binary media keys."""
+    if isinstance(value, str):
+        if value:
+            fragments.append(value)
+    elif isinstance(value, list):
+        for item in value:
+            _iter_nonbinary_string_leaves(item, fragments)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if str(key) in _BINARY_CONTENT_KEYS:
+                continue
+            _iter_nonbinary_string_leaves(item, fragments)
+
+
+def _extract_callable_invocation_fragments(call_obj: Any, fragments: list[str]) -> None:
+    """Extract scannable fragments from a ``function_call`` or ``tool_calls[*].function`` payload."""
+    if call_obj is None:
+        return
+    if isinstance(call_obj, str):
+        if call_obj:
+            fragments.append(call_obj)
+        return
+    if isinstance(call_obj, dict):
+        for key in ("name", "arguments"):
+            raw = call_obj.get(key)
+            if isinstance(raw, str):
+                if raw:
+                    fragments.append(raw)
+            elif raw is not None:
+                fragments.append(json.dumps(raw, default=str))
+        for key, extra_val in call_obj.items():
+            if key in {"name", "arguments"} or str(key) in _BINARY_CONTENT_KEYS:
+                continue
+            _iter_nonbinary_string_leaves(extra_val, fragments)
+        return
+    fragments.append(json.dumps(call_obj, default=str))
+
+
 def _extract_message_content_text(content: Any) -> str:
     """Extract text from an OpenAI string, multi-part content array, or structured value."""
     if content is None:
@@ -682,16 +937,18 @@ def _extract_message_content_text(content: Any) -> str:
         parts: list[str] = []
         for part in content:
             if isinstance(part, dict):
-                text_val = part.get("text")
-                if isinstance(text_val, str) and text_val:
-                    parts.append(text_val)
-                input_text_val = part.get("input_text")
-                if (
-                    isinstance(input_text_val, str)
-                    and input_text_val
-                    and input_text_val != text_val
-                ):
-                    parts.append(input_text_val)
+                seen_in_part: set[str] = set()
+                for text_key in ("text", "input_text", "refusal"):
+                    val = part.get(text_key)
+                    if isinstance(val, str) and val and val not in seen_in_part:
+                        parts.append(val)
+                        seen_in_part.add(val)
+                for key, extra_val in part.items():
+                    if key in {"type", "text", "input_text", "refusal"} or (
+                        str(key) in _BINARY_CONTENT_KEYS
+                    ):
+                        continue
+                    _iter_nonbinary_string_leaves(extra_val, parts)
             elif isinstance(part, str) and part:
                 parts.append(part)
         return " ".join(parts)
@@ -699,31 +956,129 @@ def _extract_message_content_text(content: Any) -> str:
 
 
 def _extract_scannable_messages_text(messages: Any) -> str:
-    """Collect all scannable text from messages and assistant tool_calls."""
+    """Collect all scannable text across message content, tool_calls, and legacy function_call."""
     if not isinstance(messages, list):
         return ""
     fragments: list[str] = []
     for msg in messages:
         if not isinstance(msg, dict):
             continue
-        text = _extract_message_content_text(msg.get("content"))
-        if text:
-            fragments.append(text)
-        reasoning_text = _extract_message_content_text(msg.get("reasoning_content"))
-        if reasoning_text:
-            fragments.append(reasoning_text)
+        for text_field in (
+            "content",
+            "reasoning_content",
+            "reasoning",
+            "refusal",
+            "name",
+        ):
+            text = _extract_message_content_text(msg.get(text_field))
+            if text:
+                fragments.append(text)
         tool_calls = msg.get("tool_calls")
         if isinstance(tool_calls, list):
             for tc in tool_calls:
-                if not isinstance(tc, dict):
-                    continue
-                fn = tc.get("function")
-                if isinstance(fn, dict):
-                    if isinstance(fn.get("name"), str):
-                        fragments.append(fn["name"])
-                    if isinstance(fn.get("arguments"), str):
-                        fragments.append(fn["arguments"])
+                if isinstance(tc, dict):
+                    _extract_callable_invocation_fragments(
+                        tc.get("function"), fragments
+                    )
+                    for tc_key, tc_val in tc.items():
+                        if tc_key in {"id", "type", "index", "function"} or (
+                            str(tc_key) in _BINARY_CONTENT_KEYS
+                        ):
+                            continue
+                        _iter_nonbinary_string_leaves(tc_val, fragments)
+                elif tc is not None:
+                    _extract_callable_invocation_fragments(tc, fragments)
+        elif tool_calls is not None:
+            _extract_callable_invocation_fragments(tool_calls, fragments)
+
+        # Legacy OpenAI messages[*].function_call ingress scan
+        if msg.get("function_call") is not None:
+            _extract_callable_invocation_fragments(msg.get("function_call"), fragments)
+
+        # Residual non-binary string leaves on any unrecognized message fields
+        for extra_key, extra_val in msg.items():
+            if (
+                extra_key in _MSG_HANDLED_OR_STRUCTURAL_KEYS
+                or str(extra_key) in _BINARY_CONTENT_KEYS
+            ):
+                continue
+            _iter_nonbinary_string_leaves(extra_val, fragments)
     return " ".join(fragments)
+
+
+_SCANNABLE_SCHEMA_TOP_KEYS = (
+    "functions",
+    "tools",
+    "tool_choice",
+    "function_call",
+    "prompt",
+    "system",
+    "response_format",
+    "guided_json",
+    "guided_regex",
+    "guided_choice",
+    "guided_grammar",
+    "guided_decoding_backend",
+    "guided_whitespace_pattern",
+    "structural_tag",
+    "structured_outputs",
+    "chat_template",
+    "chat_template_kwargs",
+    "stop",
+    "metadata",
+    "prediction",
+    "extra_body",
+    "vllm_xargs",
+    "logit_bias",
+    "lora_request",
+    "kv_transfer_params",
+    "web_search_options",
+    "audio",
+    "modalities",
+    "reasoning_effort",
+    "service_tier",
+    "user",
+)
+
+
+def _iter_nonbinary_schema_fragments(value: Any, fragments: list[str]) -> None:
+    """Append non-binary string leaves and dict keys from schema/decoding fields."""
+    if isinstance(value, str):
+        if value:
+            fragments.append(value)
+    elif isinstance(value, list):
+        for item in value:
+            _iter_nonbinary_schema_fragments(item, fragments)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            key_str = str(key)
+            if key_str in _BINARY_CONTENT_KEYS:
+                continue
+            if key_str:
+                fragments.append(key_str)
+            _iter_nonbinary_schema_fragments(item, fragments)
+
+
+def _extract_scannable_request_schema_text(body: dict[str, Any]) -> str:
+    """Extract string leaves and dynamic dict keys from request schema/decoding fields."""
+    fragments: list[str] = []
+    for top_key in _SCANNABLE_SCHEMA_TOP_KEYS:
+        if body.get(top_key) is not None:
+            _iter_nonbinary_schema_fragments(body.get(top_key), fragments)
+    return " ".join(fragments)
+
+
+def _quota_response_headers(quota_result: Any) -> dict[str, str]:
+    """Build passive, read-only quota telemetry headers for 200 OK responses."""
+    remaining = getattr(quota_result, "tokens_remaining", None)
+    if type(remaining) is not int:
+        max_tokens = getattr(quota_result, "token_quota_max", None)
+        acc_tokens = getattr(quota_result, "accumulated_tokens", None)
+        if type(max_tokens) is int and type(acc_tokens) is int:
+            remaining = max(0, max_tokens - acc_tokens)
+        else:
+            return {}
+    return {"X-Cage-Tokens-Remaining": str(max(0, remaining))}
 
 
 def _resolve_proxy_trace_id(request: Request, body: Any, span: Any) -> str:
@@ -839,8 +1194,14 @@ async def _emit_proxy_pass_evidence(
     model_id: str,
     agent_id: str | None = None,
     pii_redacted: bool = False,
+    output_fields_dropped: int = 0,
 ) -> None:
     """Commit hash-chained A.5.2 (Stage 1) and A.9.2 (Stage 4 PII) pass records.
+
+    The A.9.2 record describes the body the caller receives: ``pii_redacted``
+    is True when masking changed a returned value, and
+    ``output_fields_dropped`` counts the distinct non-null upstream fields the
+    egress allowlist withheld (a count only; the key names are upstream-chosen).
 
     When :func:`is_evidence_chain_blocking` is ``True``, routes both pass
     records through :func:`commit_decision_evidence` so a missing, stopped,
@@ -886,6 +1247,7 @@ async def _emit_proxy_pass_evidence(
         "status_code": 200,
         "model": model_id,
         "pii_redacted": bool(pii_redacted),
+        "output_fields_dropped": int(output_fields_dropped),
         "reason": "Stage 4 output PII sanitization verified",
         "timestamp": now_iso,
     }
@@ -1021,14 +1383,19 @@ async def chat_completions(
         )
 
         # Build a combined text representation of ALL messages (including multi-part
-        # content arrays and prior tool_calls arguments) for Ingress Stage 1 scan.
-        # This prevents system-only, assistant-only, or structured content arrays
-        # from bypassing the keyword filter (GHSA-hfqj-24cj-693g).
+        # content arrays, tool_calls, and legacy function_call) plus top-level
+        # prompt/tool schema fields for Ingress Stage 1 scan (GHSA-hfqj-24cj-693g).
         all_messages_text = _extract_scannable_messages_text(messages)
-        span.set_attribute(SPAN_ATTR_CONTENT_INPUT_LENGTH, len(all_messages_text))
+        request_schema_text = _extract_scannable_request_schema_text(body)
+        stage1_scan_text = (
+            f"{all_messages_text} {request_schema_text}".strip()
+            if request_schema_text
+            else all_messages_text
+        )
+        span.set_attribute(SPAN_ATTR_CONTENT_INPUT_LENGTH, len(stage1_scan_text))
 
-        # 1. Ingress Stage 1 keyword scan — applied to ALL messages, not just user role.
-        if ac_keyword_scan(all_messages_text):
+        # 1. Ingress Stage 1 keyword scan — applied to ALL messages and top-level schema text.
+        if ac_keyword_scan(stage1_scan_text):
             stamp_iso_control(span, ingress_stage=1, control="A.5.2", outcome="BLOCK")
             try:
                 await _emit_proxy_evidence(
@@ -1071,52 +1438,82 @@ async def chat_completions(
             )
 
         # ── Step 2.5: Out-of-Band Quarantine Enforcement (SC-7 / AC-3) ──
-        from src.gateway.governance.quarantine_actuator import is_workload_quarantined
+        from src.gateway.server.quarantine_guard import refuse_if_quarantined
 
-        request_thread_id = body.get("thread_id") or request.headers.get(
-            "x-cage-thread-id"
-        )
-        app_state = getattr(getattr(request, "app", None), "state", None)
-        shared_redis = getattr(app_state, "redis", None)
-        if await is_workload_quarantined(
-            thread_id=str(request_thread_id) if request_thread_id else None,
-            agent_svid=agent_id,
-            redis_client=shared_redis,
+        if q_resp := await refuse_if_quarantined(
+            request,
+            action_id="inference_chat_completions",
+            surface="inference_proxy",
+            body_params=body,
+            fallback_app_obj=inference_app,
+            verified_agent_id=agent_id,
+            span=span,
         ):
-            stamp_iso_control(span, ingress_stage=1, control="SC-7", outcome="BLOCK")
-            try:
-                await _emit_proxy_evidence(
-                    request,
-                    span=span,
-                    body=body,
-                    event_type="INFERENCE_PROXY_BLOCK",
-                    control_id="SC-7",
-                    status_code=403,
-                    reason="Workload SVID or thread is quarantined",
-                    model_id=model_id,
-                    agent_id=agent_id,
-                    extra={"thread_id": request_thread_id},
-                )
-            except EvidenceChainUnavailableError as exc:
-                return _evidence_unavailable_response(exc)
-            return JSONResponse(
-                content={
-                    "error": "workload_quarantined",
-                    "message": "Workload SVID or thread is quarantined by CAGE out-of-band governance",
-                    "agent_id": agent_id,
-                    "thread_id": request_thread_id,
-                },
-                status_code=403,
-            )
+            return q_resp
 
         # ── Step 3: Token Quota Enforcement (ISO 42001 Annex A.4) ──
         # Runs for ALL requests regardless of message role composition.
-        token_delta = _compute_token_reservation(body, all_messages_text)
+        token_delta = _compute_token_reservation(body, stage1_scan_text)
+        quota_session_id = _resolve_quota_session_id(agent_id, request, body)
 
-        quota_result = await _get_token_quota_proxy().check_and_increment(
-            agent_id=agent_id,
-            token_delta=token_delta,
-        )
+        try:
+            quota_result = await _check_quota_step(
+                quota_session_id, agent_id, token_delta
+            )
+        except QuotaExceededError as quota_exc:
+            if quota_exc.reason == "redis_unavailable":
+                if span.is_recording():
+                    span.set_attribute("cage.verdict", "INFRASTRUCTURE_BLOCK")
+                    span.set_attribute("cage.infrastructure.dependency", "redis")
+                    span.set_attribute(
+                        "cage.infrastructure.failure_code", "quota_store_unavailable"
+                    )
+                try:
+                    await _emit_proxy_evidence(
+                        request,
+                        span=span,
+                        body=body,
+                        event_type="GOVERNANCE_INFRASTRUCTURE_BLOCK",
+                        control_id="A.5.3",
+                        status_code=503,
+                        reason="Token quota store (Redis) unavailable; failing closed.",
+                        model_id=model_id,
+                        agent_id=agent_id,
+                        extra={
+                            "decision": "INFRASTRUCTURE_BLOCK",
+                            "dependency": "redis",
+                            "reason_code": "quota_store_unavailable",
+                        },
+                    )
+                except EvidenceChainUnavailableError as exc:
+                    return _evidence_unavailable_response(exc)
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "governance_dependency_unavailable",
+                        "dependency": "redis",
+                        "reason_code": "quota_store_unavailable",
+                        "message": "Token quota store (Redis) unavailable; failing closed.",
+                    },
+                )
+            if quota_exc.reason == "invalid_token_delta":
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_request_error",
+                        "message": str(quota_exc),
+                    },
+                )
+            quota_result = QuotaCheckResult(
+                allowed=False,
+                agent_id=agent_id,
+                step_count=quota_exc.current_value,
+                accumulated_tokens=quota_exc.current_value,
+                step_quota_max=quota_exc.quota_max,
+                token_quota_max=quota_exc.quota_max,
+                block_reason=quota_exc.reason,
+                session_ttl=0,
+            )
         if not quota_result.allowed:
             stamp_iso_control(span, ingress_stage=2, control="A.4", outcome="BLOCK")
             # Awaited inline — WORM and evidence stream writes must complete before
@@ -1161,6 +1558,7 @@ async def chat_completions(
                 status_code=429,
             )
         stamp_iso_control(span, ingress_stage=2, control="A.4", outcome="PASS")
+        quota_headers = _quota_response_headers(quota_result)
 
         # 4. NeMo input verification — runs for ALL requests while semantic
         # rails are on. Evaluates all_messages_text across the full conversation
@@ -1170,7 +1568,7 @@ async def chat_completions(
         # records SKIPPED with the reason code instead of a PASS that never
         # happened. Steps 4-7 are wrapped in a try/except so that any downstream
         # failure triggers a quota rollback (CTRL_TQP_007 §5.3).
-        nemo_input_text = all_messages_text if all_messages_text else last_user_msg
+        nemo_input_text = stage1_scan_text if stage1_scan_text else last_user_msg
         try:
             if rails_refusal is not None:
                 # Off by configuration. An enabled-but-absent rail (rails
@@ -1211,29 +1609,23 @@ async def chat_completions(
             raw_client = _get_http_client()
             client = await raw_client if inspect.isawaitable(raw_client) else raw_client
         except EvidenceChainUnavailableError as exc:
-            await _get_token_quota_proxy().rollback_step(
-                agent_id, reserved_tokens=token_delta
-            )
+            await _rollback_quota_step(quota_session_id, agent_id, token_delta)
             logger.error(
                 "Inference proxy refusal failed closed: evidence chain unavailable: %s",
                 exc,
             )
             return _evidence_unavailable_response(exc)
         except InferenceBackendUnavailable as exc:
-            await _get_token_quota_proxy().rollback_step(
-                agent_id, reserved_tokens=token_delta
-            )
+            await _rollback_quota_step(quota_session_id, agent_id, token_delta)
             logger.error("Inference proxy cannot forward: %s", exc)
             return _backend_unavailable_response(exc.reason_code, str(exc))
-        except Exception:
-            await _get_token_quota_proxy().rollback_step(
-                agent_id, reserved_tokens=token_delta
-            )
+        except BaseException:
+            await _shielded_quota_rollback(quota_session_id, agent_id, token_delta)
             raise
 
-        # Respect the caller's streaming preference.  When stream=True the
-        # response is proxied byte-for-byte as an SSE stream so the frontend
-        # receives real-time tokens.
+        # Respect the caller's streaming preference. When stream=True the proxy
+        # buffers the whole upstream stream, projects it through the egress
+        # allowlist and answers with newly serialized SSE frames (decision D5).
         # Use explicit truthiness check instead of identity comparison to handle
         # string "true", int 1, or bool True from various client serializers.
         stream_val = body.get("stream", False)
@@ -1281,22 +1673,31 @@ async def chat_completions(
                         stream_overflow = True
                         break
                     collected_chunks.append(chunk)
-            except HTTPException:
-                await _get_token_quota_proxy().rollback_step(
-                    agent_id, reserved_tokens=token_delta
+            except UpstreamStreamingBackendError as exc:
+                await _shielded_quota_rollback(quota_session_id, agent_id, token_delta)
+                upstream_status = (
+                    exc.upstream_status if 400 <= exc.upstream_status < 600 else 502
                 )
-                raise
-            except Exception as exc:
-                await _get_token_quota_proxy().rollback_step(
-                    agent_id, reserved_tokens=token_delta
+                gateway_status = _map_upstream_error_status(upstream_status)
+                return JSONResponse(
+                    status_code=gateway_status,
+                    content={
+                        "error": "upstream_inference_error",
+                        "upstream_status": upstream_status,
+                        "message": f"vLLM backend error {upstream_status}",
+                        "correlation_id": _canonical_uuid(exc.correlation_id)
+                        or str(_uuid.uuid4()),
+                    },
                 )
+            except BaseException as exc:
+                await _shielded_quota_rollback(quota_session_id, agent_id, token_delta)
+                if isinstance(exc, HTTPException) or not isinstance(exc, Exception):
+                    raise
                 safe_err = _safe_error_response(exc)
                 raise HTTPException(status_code=500, detail=safe_err) from exc
 
             if stream_overflow:
-                await _get_token_quota_proxy().rollback_step(
-                    agent_id, reserved_tokens=token_delta
-                )
+                await _rollback_quota_step(quota_session_id, agent_id, token_delta)
                 return JSONResponse(
                     status_code=413,
                     content={
@@ -1306,219 +1707,89 @@ async def chat_completions(
                 )
 
             raw_stream = b"".join(collected_chunks).decode(errors="replace")
-            choice_buffers: dict[int, dict[str, Any]] = {}
-            unparsed_payloads: list[str] = []
-            stream_backend_error = False
-            stream_backend_status = 502
-            stream_error_correlation_id: str | None = None
-            stream_id: str | None = None
-            stream_created: int | None = None
-            stream_model: str = model_id
-            stream_usage: dict[str, Any] | None = None
+            assembler = StreamAssembler()
+            stream_sse_error = False
+            stream_protocol_error = False
 
             for data_str in _iter_sse_data_payloads(raw_stream):
                 try:
                     chunk_json = json.loads(data_str)
-                except json.JSONDecodeError:
-                    unparsed_payloads.append(data_str)
-                    continue
-
+                except (ValueError, RecursionError):
+                    stream_protocol_error = True
+                    break
                 if not isinstance(chunk_json, dict):
-                    unparsed_payloads.append(data_str)
-                    continue
+                    stream_protocol_error = True
+                    break
 
-                err_field = str(chunk_json.get("error", ""))
-                if err_field.startswith("vLLM backend error"):
-                    stream_backend_error = True
-                    raw_status = chunk_json.get("status_code")
-                    if isinstance(raw_status, int) and not isinstance(raw_status, bool):
-                        stream_backend_status = raw_status
-                    else:
-                        parts = err_field.rsplit(" ", 1)
-                        if len(parts) == 2 and parts[1].isdigit():
-                            stream_backend_status = int(parts[1])
-                    if isinstance(chunk_json.get("correlation_id"), str):
-                        stream_error_correlation_id = chunk_json["correlation_id"]
-                    continue
+                # POAM-2026-237: Fail closed before StreamAssembler.absorb() on
+                # any upstream HTTP-200 SSE JSON frame carrying a non-null
+                # "error" key. Never trust upstream status_code or
+                # correlation_id fields from the untrusted SSE stream.
+                if chunk_json.get("error") is not None:
+                    stream_sse_error = True
+                    break
 
-                if stream_id is None and isinstance(chunk_json.get("id"), str):
-                    stream_id = chunk_json["id"]
-                if (
-                    stream_created is None
-                    and isinstance(chunk_json.get("created"), int)
-                    and not isinstance(chunk_json.get("created"), bool)
-                ):
-                    stream_created = chunk_json["created"]
-                if isinstance(chunk_json.get("model"), str) and chunk_json["model"]:
-                    stream_model = chunk_json["model"]
-                if isinstance(chunk_json.get("usage"), dict):
-                    stream_usage = chunk_json["usage"]
+                assembler.absorb(chunk_json)
 
-                choices_list = chunk_json.get("choices")
-                if not isinstance(choices_list, list):
-                    continue
-                for pos, choice_obj in enumerate(choices_list):
-                    if not isinstance(choice_obj, dict):
-                        continue
-                    raw_c_idx = choice_obj.get("index", pos)
-                    c_idx = (
-                        raw_c_idx
-                        if isinstance(raw_c_idx, int)
-                        and not isinstance(raw_c_idx, bool)
-                        else pos
-                    )
-                    c_buf = choice_buffers.setdefault(
-                        c_idx,
-                        {
-                            "content": None,
-                            "reasoning_content": None,
-                            "tool_calls": {},
-                            "finish_reason": None,
-                        },
-                    )
-                    if choice_obj.get("finish_reason"):
-                        c_buf["finish_reason"] = str(choice_obj["finish_reason"])
-                    delta_obj = choice_obj.get("delta")
-                    if not isinstance(delta_obj, dict):
-                        continue
-                    delta_content = delta_obj.get("content")
-                    if isinstance(delta_content, str) and delta_content:
-                        c_buf["content"] = (c_buf["content"] or "") + delta_content
-                    delta_reasoning = delta_obj.get("reasoning_content")
-                    if isinstance(delta_reasoning, str) and delta_reasoning:
-                        c_buf["reasoning_content"] = (
-                            c_buf["reasoning_content"] or ""
-                        ) + delta_reasoning
-                    for idx, tc in enumerate(delta_obj.get("tool_calls") or []):
-                        if not isinstance(tc, dict):
-                            continue
-                        raw_tc_idx = tc.get("index", idx)
-                        tc_idx = (
-                            int(raw_tc_idx)
-                            if isinstance(raw_tc_idx, int)
-                            and not isinstance(raw_tc_idx, bool)
-                            else idx
-                        )
-                        entry = c_buf["tool_calls"].setdefault(
-                            tc_idx,
-                            {"id": "", "name": "", "arguments": ""},
-                        )
-                        if tc.get("id"):
-                            entry["id"] = str(tc["id"])
-                        fn = tc.get("function") or {}
-                        if isinstance(fn, dict):
-                            if fn.get("name"):
-                                entry["name"] += str(fn["name"])
-                            if fn.get("arguments"):
-                                entry["arguments"] += str(fn["arguments"])
-
-            # [KC-01] / [F-15] FIRST: Abort on streaming backend >= 400 error BEFORE emitting PASS evidence!
-            if stream_backend_error:
-                await _get_token_quota_proxy().rollback_step(
-                    agent_id, reserved_tokens=token_delta
+            # [KC-01] / [F-15] / [POAM-2026-237]: Abort on upstream HTTP-200 SSE
+            # error frames BEFORE sanitize_stream() or emitting PASS evidence.
+            if stream_sse_error:
+                await _rollback_quota_step(quota_session_id, agent_id, token_delta)
+                sse_correlation_id = str(_uuid.uuid4())
+                logger.error(
+                    "Upstream HTTP-200 SSE stream emitted an error frame; "
+                    "failing closed [correlation_id=%s]",
+                    sse_correlation_id,
                 )
-                upstream_status = (
-                    stream_backend_status if 400 <= stream_backend_status < 600 else 502
-                )
-                gateway_status = _map_upstream_error_status(upstream_status)
                 return JSONResponse(
-                    status_code=gateway_status,
+                    status_code=502,
                     content={
                         "error": "upstream_inference_error",
-                        "upstream_status": upstream_status,
-                        "message": f"vLLM backend error {upstream_status}",
-                        "correlation_id": stream_error_correlation_id
-                        or str(_uuid.uuid4()),
+                        "upstream_status": 502,
+                        "message": "Upstream inference stream returned an error frame",
+                        "correlation_id": sse_correlation_id,
                     },
                 )
 
-            stream_pii_redacted = False
-            sanitized_choices: list[dict[str, Any]] = []
-            try:
-                if unparsed_payloads:
-                    joined_unparsed = "\n".join(unparsed_payloads)
-                    safe_unparsed = await _mask_output(rails, joined_unparsed)
-                    if safe_unparsed != joined_unparsed:
-                        stream_pii_redacted = True
-                        if not choice_buffers:
-                            sanitized_choices.append(
-                                {
-                                    "index": 0,
-                                    "content": safe_unparsed,
-                                    "reasoning_content": None,
-                                    "tool_calls": [],
-                                    "finish_reason": "stop",
-                                }
-                            )
-
-                for c_idx in sorted(choice_buffers):
-                    c_buf = choice_buffers[c_idx]
-                    raw_c_content: str | None = c_buf["content"]
-                    safe_c_content: str | None = raw_c_content
-                    if raw_c_content:
-                        safe_c_content = await _mask_output(rails, raw_c_content)
-                        if safe_c_content != raw_c_content:
-                            stream_pii_redacted = True
-
-                    raw_c_reasoning: str | None = c_buf["reasoning_content"]
-                    safe_c_reasoning: str | None = raw_c_reasoning
-                    if raw_c_reasoning:
-                        safe_c_reasoning = await _mask_output(rails, raw_c_reasoning)
-                        if safe_c_reasoning != raw_c_reasoning:
-                            stream_pii_redacted = True
-
-                    tc_map: dict[int, dict[str, str]] = c_buf["tool_calls"]
-                    sanitized_tcs: list[dict[str, Any]] = []
-                    for tc_idx in sorted(tc_map):
-                        tc_entry = tc_map[tc_idx]
-                        raw_args = tc_entry["arguments"]
-                        safe_args_str = raw_args
-                        if raw_args:
-                            safe_args_str, was_modified = await _mask_tool_arguments(
-                                rails, raw_args
-                            )
-                            if was_modified:
-                                stream_pii_redacted = True
-                        sanitized_tcs.append(
-                            {
-                                "id": tc_entry["id"] or f"call-{tc_idx}",
-                                "type": "function",
-                                "function": {
-                                    "name": tc_entry["name"],
-                                    "arguments": safe_args_str,
-                                },
-                            }
-                        )
-
-                    finish_reason = c_buf["finish_reason"] or (
-                        "tool_calls" if sanitized_tcs else "stop"
-                    )
-                    sanitized_choices.append(
-                        {
-                            "index": c_idx,
-                            "content": safe_c_content,
-                            "reasoning_content": safe_c_reasoning,
-                            "tool_calls": sanitized_tcs,
-                            "finish_reason": finish_reason,
-                        }
-                    )
-            except Exception:
-                await _get_token_quota_proxy().rollback_step(
-                    agent_id, reserved_tokens=token_delta
+            # A data payload that is not a JSON object cannot be projected onto
+            # the egress allowlist, so it is neither masked as text nor
+            # replayed: the request fails closed before any PASS evidence.
+            if stream_protocol_error:
+                await _rollback_quota_step(quota_session_id, agent_id, token_delta)
+                protocol_correlation_id = str(_uuid.uuid4())
+                logger.error(
+                    "Upstream stream carried a data payload that is not a JSON "
+                    "object; failing closed [correlation_id=%s]",
+                    protocol_correlation_id,
                 )
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "error": "upstream_protocol_error",
+                        "message": "Upstream stream carried a data payload that "
+                        "is not a JSON object",
+                        "correlation_id": protocol_correlation_id,
+                    },
+                )
+
+            try:
+                stream_completion, stream_report = await sanitize_stream(
+                    assembler,
+                    _ProxyMasker(rails),
+                    fallback_model=model_id,
+                    now=int(time.time()),
+                )
+            except BaseException:
+                await _shielded_quota_rollback(quota_session_id, agent_id, token_delta)
                 raise
 
             # Record lengths ONLY — never message/response content on OTel spans (#774).
             if span.is_recording():
-                stream_output_length = sum(
-                    len(sc.get("content") or "")
-                    + len(sc.get("reasoning_content") or "")
-                    for sc in sanitized_choices
-                )
                 span.set_attribute(
-                    SPAN_ATTR_CONTENT_OUTPUT_LENGTH, stream_output_length
+                    SPAN_ATTR_CONTENT_OUTPUT_LENGTH,
+                    completion_text_length(stream_completion),
                 )
-                span.set_attribute("gen_ai.response.model", stream_model)
+                span.set_attribute("gen_ai.response.model", stream_completion["model"])
 
             try:
                 await _emit_proxy_pass_evidence(
@@ -1527,58 +1798,45 @@ async def chat_completions(
                     body=body,
                     model_id=model_id,
                     agent_id=agent_id,
-                    pii_redacted=stream_pii_redacted,
+                    pii_redacted=stream_report.pii_redacted,
+                    output_fields_dropped=stream_report.fields_dropped,
                 )
             except EvidenceChainUnavailableError as exc:
-                await _get_token_quota_proxy().rollback_step(
-                    agent_id, reserved_tokens=token_delta
-                )
+                await _rollback_quota_step(quota_session_id, agent_id, token_delta)
                 logger.error(
                     "Inference proxy streaming pass failed closed: evidence chain unavailable: %s",
                     exc,
                 )
                 return _evidence_unavailable_response(exc)
+            except BaseException:
+                await _shielded_quota_rollback(quota_session_id, agent_id, token_delta)
+                raise
 
-            await _reconcile_actual_usage(agent_id, token_delta, stream_usage)
+            await _reconcile_actual_usage(
+                quota_session_id,
+                token_delta,
+                stream_completion.get("usage"),
+                workload_id=agent_id,
+            )
 
-            if stream_pii_redacted:
+            if stream_report.pii_redacted:
                 logger.info(
                     "Streaming output redacted by Stage 4 guardrails: model=%s",
                     model_id,
                 )
-                ts_now = int(time.time())
-                sse_frames = _build_redacted_sse_bytes(
-                    stream_id=stream_id or f"chatcmpl-{ts_now}",
-                    created=stream_created if stream_created is not None else ts_now,
-                    model_id=stream_model,
-                    sanitized_choices=sanitized_choices,
-                    usage=stream_usage,
-                )
+            sse_frames = encode_sse_frames(stream_completion)
 
-                async def _replay_redacted() -> AsyncIterator[bytes]:
-                    for frame in sse_frames:
-                        yield frame
-
-                return StreamingResponse(
-                    _replay_redacted(),
-                    media_type="text/event-stream",
-                    headers={
-                        "Cache-Control": "no-cache",
-                        "X-Accel-Buffering": "no",
-                    },
-                )
-
-            # Content passed output filtering — re-stream the collected chunks
-            async def _replay_chunks() -> AsyncIterator[bytes]:
-                for c in collected_chunks:
-                    yield c
+            async def _emit_frames() -> AsyncIterator[bytes]:
+                for frame in sse_frames:
+                    yield frame
 
             return StreamingResponse(
-                _replay_chunks(),
+                _emit_frames(),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
                     "X-Accel-Buffering": "no",
+                    **quota_headers,
                 },
             )
 
@@ -1609,96 +1867,37 @@ async def chat_completions(
                         "correlation_id": correlation_id,
                     },
                 )
-            vllm_response = resp.json()
-            if not isinstance(vllm_response, dict):
+            upstream_completion = resp.json()
+            if not isinstance(upstream_completion, dict):
                 raise ValueError("Upstream inference response was not a JSON object")
-        except HTTPException:
-            # MED-6 fix: roll back quota on vLLM HTTP errors (4xx/5xx).
-            await _get_token_quota_proxy().rollback_step(
-                agent_id, reserved_tokens=token_delta
-            )
-            raise
-        except Exception as exc:
-            # MED-6 fix: roll back quota on connection/timeout/parse errors.
-            await _get_token_quota_proxy().rollback_step(
-                agent_id, reserved_tokens=token_delta
-            )
+        except BaseException as exc:
+            # MED-6 / KC-05 fix: shielded rollback on HTTP errors, network errors, and CancelledError.
+            await _shielded_quota_rollback(quota_session_id, agent_id, token_delta)
+            if isinstance(exc, HTTPException) or not isinstance(exc, Exception):
+                raise
             safe_err = _safe_error_response(exc)
             raise HTTPException(status_code=500, detail=safe_err) from exc
 
-        # 6. Output filtering / PII masking across ALL completion choices (POAM-2026-209)
-        non_stream_pii_redacted = False
+        # 6. Egress allowlist + PII masking across ALL completion choices
+        # (POAM-2026-209). The returned body is built from scratch; the upstream
+        # JSON is never mutated or returned.
         try:
-            for choice in vllm_response.get("choices") or []:
-                if not isinstance(choice, dict):
-                    continue
-                message = choice.get("message")
-                if not isinstance(message, dict):
-                    continue
-
-                if (
-                    choice.get("finish_reason") == "tool_calls"
-                    or "tool_calls" in message
-                ):
-                    for tool_call in message.get("tool_calls") or []:
-                        if (
-                            isinstance(tool_call, dict)
-                            and isinstance(tool_call.get("function"), dict)
-                            and "arguments" in tool_call["function"]
-                        ):
-                            raw_args = tool_call["function"]["arguments"]
-                            if raw_args and isinstance(raw_args, str):
-                                safe_args_str, args_mod = await _mask_tool_arguments(
-                                    rails, raw_args
-                                )
-                                if args_mod:
-                                    non_stream_pii_redacted = True
-                                tool_call["function"]["arguments"] = safe_args_str
-                orig_content = message.get("content")
-                if isinstance(orig_content, str) and orig_content:
-                    safe_content = await _mask_output(rails, orig_content)
-                    if safe_content != orig_content:
-                        non_stream_pii_redacted = True
-                    message["content"] = safe_content
-                elif isinstance(orig_content, list) and orig_content:
-                    safe_list, list_mod = await _mask_json_value(rails, orig_content)
-                    if list_mod:
-                        non_stream_pii_redacted = True
-                    message["content"] = safe_list
-
-                orig_reasoning = message.get("reasoning_content")
-                if isinstance(orig_reasoning, str) and orig_reasoning:
-                    safe_reasoning = await _mask_output(rails, orig_reasoning)
-                    if safe_reasoning != orig_reasoning:
-                        non_stream_pii_redacted = True
-                    message["reasoning_content"] = safe_reasoning
-                elif isinstance(orig_reasoning, list) and orig_reasoning:
-                    safe_r_list, r_mod = await _mask_json_value(rails, orig_reasoning)
-                    if r_mod:
-                        non_stream_pii_redacted = True
-                    message["reasoning_content"] = safe_r_list
-        except Exception:
-            await _get_token_quota_proxy().rollback_step(
-                agent_id, reserved_tokens=token_delta
+            completion, report = await sanitize_completion(
+                upstream_completion,
+                _ProxyMasker(rails),
+                fallback_model=model_id,
+                now=int(time.time()),
             )
+        except BaseException:
+            await _shielded_quota_rollback(quota_session_id, agent_id, token_delta)
             raise
 
         # Record lengths ONLY — never message/response content on OTel spans (#774).
         if span.is_recording():
-            output_length = sum(
-                len(_extract_message_content_text(choice["message"].get("content")))
-                + len(
-                    _extract_message_content_text(
-                        choice["message"].get("reasoning_content")
-                    )
-                )
-                for choice in vllm_response.get("choices") or []
-                if isinstance(choice, dict) and isinstance(choice.get("message"), dict)
-            )
-            span.set_attribute(SPAN_ATTR_CONTENT_OUTPUT_LENGTH, output_length)
             span.set_attribute(
-                "gen_ai.response.model", vllm_response.get("model", model_id)
+                SPAN_ATTR_CONTENT_OUTPUT_LENGTH, completion_text_length(completion)
             )
+            span.set_attribute("gen_ai.response.model", completion["model"])
 
         try:
             await _emit_proxy_pass_evidence(
@@ -1707,17 +1906,24 @@ async def chat_completions(
                 body=body,
                 model_id=model_id,
                 agent_id=agent_id,
-                pii_redacted=non_stream_pii_redacted,
+                pii_redacted=report.pii_redacted,
+                output_fields_dropped=report.fields_dropped,
             )
         except EvidenceChainUnavailableError as exc:
-            await _get_token_quota_proxy().rollback_step(
-                agent_id, reserved_tokens=token_delta
-            )
+            await _rollback_quota_step(quota_session_id, agent_id, token_delta)
             logger.error(
                 "Inference proxy pass failed closed: evidence chain unavailable: %s",
                 exc,
             )
             return _evidence_unavailable_response(exc)
+        except BaseException:
+            await _shielded_quota_rollback(quota_session_id, agent_id, token_delta)
+            raise
 
-        await _reconcile_actual_usage(agent_id, token_delta, vllm_response.get("usage"))
-        return JSONResponse(content=vllm_response)
+        await _reconcile_actual_usage(
+            quota_session_id,
+            token_delta,
+            completion.get("usage"),
+            workload_id=agent_id,
+        )
+        return JSONResponse(content=completion, headers=quota_headers)

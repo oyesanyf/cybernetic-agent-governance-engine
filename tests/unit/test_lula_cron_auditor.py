@@ -57,8 +57,9 @@ class TestDockerfileAndModuleHardening:
         assert ":latest" not in text
         assert "ARG LULA_VERSION=0.16.0" in text
         assert (
-            "5581257b6d0bf446e0a6ca3598de1697565f343f40e73055d0320a11d3a8c25e" in text
+            "e0653beff9ea5b0d16773dc6c33e2900dfee13b1bb3da266bca5453e59be2ccd" in text
         )
+        assert "GOTOOLCHAIN=local" in text
         assert "sha256sum -c -" in text
         assert "apk add --no-cache ca-certificates curl jq" in text
         assert "USER 65532:65532" in text
@@ -77,7 +78,7 @@ class TestDockerfileAndModuleHardening:
             "ClusterRole must never grant cluster-wide secrets access"
         )
         assert '"*"' not in cr_body
-        for verbs in re.findall(r"verbs\s*=\s*\[([^\]]+)\]", main_tf):
+        for verbs in re.findall(r"verbs\s*=\s*\[([^\]]+)\]", cr_body):
             parsed = set(re.findall(r'"([^"]+)"', verbs))
             assert parsed == {"get", "list"}, (
                 f"Expected read-only get/list verbs, got {parsed}"
@@ -89,8 +90,13 @@ class TestDockerfileAndModuleHardening:
             re.M | re.S,
         )
         assert ns_role_match is not None
-        assert "namespace = var.namespace" in ns_role_match.group(1)
-        assert 'resources  = ["secrets"]' in ns_role_match.group(1)
+        ns_body = ns_role_match.group(1)
+        assert "namespace = var.namespace" in ns_body
+        assert 'resources      = ["secrets"]' in ns_body
+        assert 'resource_names = ["gateway-secrets"]' in ns_body
+        ns_verbs = re.findall(r"verbs\s*=\s*\[([^\]]+)\]", ns_body)
+        assert len(ns_verbs) == 1
+        assert set(re.findall(r'"([^"]+)"', ns_verbs[0])) == {"get"}
 
     def test_lula_cron_security_context_and_linkerd_injection(self) -> None:
         main_tf = (LULA_CRON_DIR / "main.tf").read_text(encoding="utf-8")
@@ -101,6 +107,43 @@ class TestDockerfileAndModuleHardening:
         assert "run_as_user                = 65532" in main_tf
         assert "run_as_group               = 65532" in main_tf
         assert 'drop = ["ALL"]' in main_tf
+
+    def test_lula_reader_covers_ia3_crds_and_ia5_uses_named_secret_get(self) -> None:
+        """Keep lula_reader RBAC aligned with ia3 CRDs and ia5 aligned with named-secret GET."""
+        import yaml
+
+        main_tf = (LULA_CRON_DIR / "main.tf").read_text(encoding="utf-8")
+        cluster_role_match = re.search(
+            r'resource\s+"kubernetes_cluster_role_v1"\s+"lula_reader"\s*\{(.*?)^\}',
+            main_tf,
+            re.M | re.S,
+        )
+        assert cluster_role_match is not None
+        cr_body = cluster_role_match.group(1)
+        assert 'api_groups = ["policy.linkerd.io"]' in cr_body
+        assert 'resources  = ["servers", "authorizationpolicies"]' in cr_body
+        assert 'api_groups = ["admissionregistration.k8s.io"]' in cr_body
+        assert 'resources  = ["validatingadmissionpolicies"]' in cr_body
+
+        ia5_doc = yaml.safe_load(
+            (REPO_ROOT / "compliance" / "lula" / "lula-validation-ia5.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        payload = yaml.safe_load(
+            ia5_doc["component-definition"]["back-matter"]["resources"][0][
+                "description"
+            ]
+        )
+        secrets_entry = next(
+            r
+            for r in payload["domain"]["kubernetes-spec"]["resources"]
+            if r["name"] == "cage-secrets"
+        )
+        assert secrets_entry["resource-rule"]["name"] == "gateway-secrets"
+        rego = payload["provider"]["opa-spec"]["rego"]
+        assert 'is_object(input["cage-secrets"])' in rego
+        assert 'input["cage-secrets"].metadata.name == "gateway-secrets"' in rego
 
 
 def _write_executable(path: Path, content: str) -> None:
@@ -323,6 +366,116 @@ exit 0
         proc = self._run(bin_dir, specs_dir, tmp_path)
         assert proc.returncode == 1
         assert "failed to POST lula_audit event" in proc.stderr
+
+    def test_startup_grace_not_satisfied_never_enters_satisfied_controls(
+        self, tmp_path: Path
+    ) -> None:
+        bin_dir, specs_dir, log_file = self._setup_mock_tools(
+            tmp_path, lula_output="unused\n"
+        )
+        _write_executable(
+            bin_dir / "lula",
+            """#!/bin/sh
+out=""
+spec=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -f) spec="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$spec" in
+  *lula-validation-a52*)
+    cat > "$out" <<'YAML'
+assessment-results:
+  results:
+    - findings:
+        - target:
+            status:
+              state: not-satisfied
+      observations:
+        - description: check
+          relevant-evidence:
+            - description: "Result: not-satisfied"
+              remarks: "lula.assessment_remark: assessment_status=startup_grace; control_id=A.5.2; total_traces=0; min_sample_size=300; safety_rate=null; threshold=0.99; evidence_age_seconds=0; startup_grace_active=true"
+YAML
+    ;;
+  *)
+    cat > "$out" <<'YAML'
+assessment-results:
+  results:
+    - findings:
+        - target:
+            status:
+              state: satisfied
+      observations:
+        - description: check
+          relevant-evidence:
+            - description: "Result: satisfied"
+YAML
+    ;;
+esac
+""",
+        )
+        (specs_dir / "lula-validation-ac2.yaml").write_text(
+            "metadata: {}\n", encoding="utf-8"
+        )
+        (specs_dir / "lula-validation-a52.yaml").write_text(
+            "metadata: {}\n", encoding="utf-8"
+        )
+
+        proc = self._run(bin_dir, specs_dir, tmp_path)
+        assert proc.returncode == 0, proc.stderr
+        assert "STARTUP_GRACE: lula-validation-a52" in proc.stdout
+
+        post_line = next(
+            line
+            for line in log_file.read_text(encoding="utf-8").splitlines()
+            if "/v1/infra/events" in line
+        )
+        _, _, raw_json = post_line.split("|", 2)
+        payload = json.loads(raw_json)
+        assert payload["evaluated_count"] == 2
+        assert payload["satisfied_count"] == 1
+        assert payload["failed_count"] == 0
+        assert payload["startup_grace_count"] == 1
+        assert payload["startup_grace_controls"] == ["lula-validation-a52"]
+        assert payload["summary"].startswith("lula_audit STARTUP_GRACE: 1/2 satisfied")
+
+        receipt_line = next(
+            line
+            for line in proc.stdout.splitlines()
+            if "cage_lula_audit_receipt_v1" in line
+        )
+        receipt = json.loads(receipt_line)["cage_lula_audit_receipt_v1"]
+        assert receipt["satisfied_controls"] == ["lula-validation-ac2"]
+        assert receipt["startup_grace_controls"] == ["lula-validation-a52"]
+        assert receipt["startup_grace_count"] == 1
+
+    def test_startup_grace_with_satisfied_state_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        bin_dir, specs_dir, _ = self._setup_mock_tools(
+            tmp_path,
+            lula_output=(
+                "assessment-results:\n"
+                "  results:\n"
+                "    - findings:\n"
+                "        - target:\n"
+                "            status:\n"
+                "              state: satisfied\n"
+                "      observations:\n"
+                "        - relevant-evidence:\n"
+                "            - remarks: 'lula.assessment_remark: assessment_status=startup_grace; control_id=A.5.2'\n"
+            ),
+        )
+        (specs_dir / "lula-validation-a52.yaml").write_text(
+            "metadata: {}\n", encoding="utf-8"
+        )
+        proc = self._run(bin_dir, specs_dir, tmp_path)
+        assert proc.returncode == 1
+        assert "FAIL: lula-validation-a52" in proc.stderr
 
 
 class TestComplianceBridgeLulaAuditIntegration:

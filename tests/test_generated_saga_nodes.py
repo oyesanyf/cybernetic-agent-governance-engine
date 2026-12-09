@@ -49,7 +49,7 @@ def _make_ledger_entry(
         "action": action,
         "idempotency_key": idempotency_key,
         "status": status,
-        "context_data": context_data or {"transaction_id": "tx-001", "amount": 100},
+        "context_data": context_data or {"idempotency_key": "tx-001", "amount": 100},
     }
 
 
@@ -133,10 +133,13 @@ class TestDeriveIdempotencyKey:
         expected = hashlib.sha256(raw.encode()).hexdigest()[:32]
         assert saga._derive_idempotency_key("tx-xyz", "reverse_trade") == expected
 
-    def test_empty_strings_produce_valid_key(self) -> None:
-        key = saga._derive_idempotency_key("", "")
-        assert len(key) == 32
-        assert isinstance(key, str)
+    def test_empty_idempotency_key_or_action_raises(self) -> None:
+        with pytest.raises(ValueError, match="idempotency_key"):
+            saga._derive_idempotency_key("", "reverse_trade")
+        with pytest.raises(ValueError, match="idempotency_key"):
+            saga._derive_idempotency_key("   ", "reverse_trade")
+        with pytest.raises(ValueError, match="action"):
+            saga._derive_idempotency_key("tx-001", "")
 
 
 # ===========================================================================
@@ -191,7 +194,7 @@ class TestForwardExecuteTradeNodeUCA4:
             transactions=transactions,
             currency="USD",
             side="buy",
-            transaction_id=self._TX_ID,
+            idempotency_key=self._TX_ID,
         )
 
     def _expected_arguments(self) -> dict[str, Any]:
@@ -200,7 +203,7 @@ class TestForwardExecuteTradeNodeUCA4:
             "amount": 500,
             "currency": "USD",
             "side": "buy",
-            "transaction_id": self._TX_ID,
+            "idempotency_key": self._TX_ID,
         }
 
     def _run_forward(
@@ -276,7 +279,7 @@ class TestForwardExecuteTradeNodeUCA4:
         assert len(entries) == 1
         assert entries[0]["status"] == "COMPLETED"
 
-    def test_completed_entry_key_derives_from_transaction_id(self) -> None:
+    def test_completed_entry_key_derives_from_idempotency_key(self) -> None:
         _, returned, _ = self._run_forward(self._trade_state())
 
         entry = returned["completed_transactions"][0]
@@ -298,9 +301,48 @@ class TestForwardExecuteTradeNodeUCA4:
             self._trade_state(), outcome="BLOCKED: governance refused"
         )
 
-        context = returned["completed_transactions"][0]["context_data"]
+        entry = returned["completed_transactions"][0]
+        assert entry["status"] == "BLOCKED"
+        assert entry["idempotency_key"] == ""
+        context = entry["context_data"]
         assert context["outcome"] == "BLOCKED"
         assert context["detail"] == "governance refused"
+
+    @pytest.mark.parametrize(
+        ("outcome_str", "expected_status"),
+        [
+            ("BLOCKED: opa deny", "BLOCKED"),
+            ("DENIED: stpa rule", "DENIED"),
+            ("DEFERRED: hitl required", "DEFERRED"),
+            ("ERROR: downstream failure", "ERROR"),
+            ("UNEXPECTED_STRING", "REJECTED"),
+        ],
+    )
+    def test_unexecuted_outcomes_do_not_trigger_saga_compensation(
+        self, outcome_str: str, expected_status: str
+    ) -> None:
+        _, returned, _ = self._run_forward(self._trade_state(), outcome=outcome_str)
+        entry = returned["completed_transactions"][0]
+        assert entry["status"] == expected_status
+        assert entry["idempotency_key"] == ""
+
+        routed = saga.saga_router_node(
+            _make_state(transactions=returned["completed_transactions"])  # type: ignore[arg-type]
+        )
+        assert routed == {"safety_status": "BLOCKED"}
+
+    def test_missing_or_blank_idempotency_key_fails_closed_before_mcp(self) -> None:
+        state = _make_state(currency="USD", side="buy")
+        call_tool = AsyncMock()
+        client = MagicMock(call_tool=call_tool)
+        with (
+            patch.object(saga, "_get_mcp_client", return_value=client),
+            patch.object(saga, "_run_async", side_effect=asyncio.run),
+        ):
+            gen = saga.forward_execute_trade_node_uca_4(state)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="idempotency_key"):
+                next(gen)
+        call_tool.assert_not_called()
 
     def test_sequence_id_increments_from_existing_transactions(self) -> None:
         existing = [_make_ledger_entry(sequence_id=4)]
@@ -337,7 +379,7 @@ class TestForwardExecuteTradeNodeUCA4:
             "completed_transactions", []
         )
         assert [e["status"] for e in ledger] == ["PENDING"]
-        assert ledger[0]["context_data"]["transaction_id"] == self._TX_ID
+        assert ledger[0]["context_data"]["idempotency_key"] == self._TX_ID
 
         routed = saga.saga_router_node(_make_state(transactions=ledger))  # type: ignore[arg-type]
         assert routed["safety_status"] == "ESCALATED"
@@ -440,12 +482,12 @@ class TestCompensateReverseTradeNodeUCA4:
             _make_ledger_entry(
                 status="COMPLETED",
                 sequence_id=0,
-                context_data={"transaction_id": "tx-old", "amount": 100},
+                context_data={"idempotency_key": "tx-old", "amount": 100},
             ),
             _make_ledger_entry(
                 status="COMPLETED",
                 sequence_id=1,
-                context_data={"transaction_id": "tx-new", "amount": 200},
+                context_data={"idempotency_key": "tx-new", "amount": 200},
             ),
         ]
         state = _make_state(transactions=txns)
@@ -453,7 +495,7 @@ class TestCompensateReverseTradeNodeUCA4:
 
         # The compensating node picks the last COMPLETED in reversed order
         entry = result["completed_transactions"][0]
-        assert entry["context_data"]["transaction_id"] == "tx-new"
+        assert entry["context_data"]["idempotency_key"] == "tx-new"
 
     def test_rolled_back_timestamp_is_updated(self) -> None:
         """The ROLLED_BACK entry timestamp must differ from the original COMPLETED one."""
@@ -570,14 +612,14 @@ class TestSagaRouterNode:
                 sequence_id=0,
                 uca_ref="UCA-4",
                 action="execute_trade",
-                context_data={"transaction_id": "tx-old", "amount": 100},
+                context_data={"idempotency_key": "tx-old", "amount": 100},
             ),
             _make_ledger_entry(
                 status="COMPLETED",
                 sequence_id=5,
                 uca_ref="UCA-4",
                 action="execute_trade",
-                context_data={"transaction_id": "tx-new", "amount": 200},
+                context_data={"idempotency_key": "tx-new", "amount": 200},
             ),
         ]
         state = _make_state(transactions=txns)
@@ -586,7 +628,7 @@ class TestSagaRouterNode:
         # The highest-sequence entry (tx-new, seq=5) is processed
         assert result["safety_status"] == "BLOCKED"
         rolled_back_entry = result["completed_transactions"][0]
-        assert rolled_back_entry["context_data"]["transaction_id"] == "tx-new"
+        assert rolled_back_entry["context_data"]["idempotency_key"] == "tx-new"
 
     def test_pending_entry_takes_priority_over_completed(self) -> None:
         """If any PENDING exists alongside COMPLETED, ghost-state path fires first."""
